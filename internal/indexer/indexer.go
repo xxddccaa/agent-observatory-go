@@ -13,6 +13,7 @@ import (
 
 	"github.com/agent-observatory/agent-observatory-go/internal/adapters"
 	"github.com/agent-observatory/agent-observatory-go/internal/discovery"
+	"github.com/agent-observatory/agent-observatory-go/internal/identity"
 	"github.com/agent-observatory/agent-observatory-go/internal/model"
 	"github.com/agent-observatory/agent-observatory-go/internal/storage"
 )
@@ -26,11 +27,16 @@ const (
 
 // Options configures the Indexer service.
 type Options struct {
-	ExtraRoots     map[string][]string
-	Layouts        map[string][]string
-	CustomAdapters []adapters.Adapter
-	PollInterval   time.Duration
-	OnCycleError   func(stats model.CycleStats, summary string)
+	CollectionMode   string
+	CurrentAccount   identity.Account
+	AccountDiscovery func(context.Context) ([]identity.Account, []string, error)
+	OnRootError      func(model.RootError)
+	OnWarning        func(string)
+	ExtraRoots       map[string][]string
+	Layouts          map[string][]string
+	CustomAdapters   []adapters.Adapter
+	PollInterval     time.Duration
+	OnCycleError     func(stats model.CycleStats, summary string)
 }
 
 type settledEntry struct {
@@ -41,12 +47,25 @@ type settledEntry struct {
 
 // Indexer coordinates read-only discovery, planning, ingestion, and SQLite persistence.
 type Indexer struct {
-	store        *storage.Store
-	adapters     []adapters.Adapter
-	extraRoots   map[string][]string
-	layouts      map[string][]string
-	pollInterval time.Duration
-	onCycleError func(stats model.CycleStats, summary string)
+	accountErrors    []model.RootError
+	cycleMu          sync.Mutex
+	collectionMode   string
+	currentAccount   identity.Account
+	accountDiscovery func(context.Context) ([]identity.Account, []string, error)
+	accounts         []identity.Account
+	adapterCache     map[string]adapters.Adapter
+	customAdapters   bool
+	onRootError      func(model.RootError)
+	onWarning        func(string)
+	lastWarning      string
+	lastRootErrors   map[string]bool
+	startupError     error
+	store            *storage.Store
+	adapters         []adapters.Adapter
+	extraRoots       map[string][]string
+	layouts          map[string][]string
+	pollInterval     time.Duration
+	onCycleError     func(stats model.CycleStats, summary string)
 
 	mu            sync.RWMutex
 	settled       map[string]settledEntry
@@ -61,22 +80,42 @@ func New(store *storage.Store, opts Options) *Indexer {
 		poll = defaultPollInterval
 	}
 
+	mode := opts.CollectionMode
+	if mode == "" {
+		mode = identity.Personal
+	}
+	current := opts.CurrentAccount
+	var startupError error
+	if current.Home == "" {
+		current, _, startupError = identity.Current(context.Background())
+	}
+	accountDiscovery := opts.AccountDiscovery
+	if accountDiscovery == nil {
+		accountDiscovery = identity.Accounts
+	}
 	var registered []adapters.Adapter
-	if len(opts.CustomAdapters) > 0 {
-		registered = append(registered, opts.CustomAdapters...)
-	} else {
-		registered = buildDefaultAdapters(store, opts.ExtraRoots, opts.Layouts)
+	for _, adapter := range opts.CustomAdapters {
+		registered = append(registered, &ownedAdapter{Adapter: adapter, owner: current})
 	}
 
 	nowStr := model.FormatUTC(time.Now())
 	return &Indexer{
-		store:        store,
-		adapters:     registered,
-		extraRoots:   opts.ExtraRoots,
-		layouts:      opts.Layouts,
-		pollInterval: poll,
-		onCycleError: opts.OnCycleError,
-		settled:      make(map[string]settledEntry),
+		collectionMode:   mode,
+		currentAccount:   current,
+		accountDiscovery: accountDiscovery,
+		adapterCache:     make(map[string]adapters.Adapter),
+		customAdapters:   len(opts.CustomAdapters) > 0,
+		onRootError:      opts.OnRootError,
+		onWarning:        opts.OnWarning,
+		lastRootErrors:   make(map[string]bool),
+		startupError:     startupError,
+		store:            store,
+		adapters:         registered,
+		extraRoots:       opts.ExtraRoots,
+		layouts:          opts.Layouts,
+		pollInterval:     poll,
+		onCycleError:     opts.OnCycleError,
+		settled:          make(map[string]settledEntry),
 		status: model.IndexerStatus{
 			Status:    "starting",
 			StartedAt: nowStr,
@@ -84,58 +123,29 @@ func New(store *storage.Store, opts Options) *Indexer {
 	}
 }
 
-func buildDefaultAdapters(store *storage.Store, extraRoots, layouts map[string][]string) []adapters.Adapter {
-	var out []adapters.Adapter
-	base := layouts
-	if base == nil {
-		base = discovery.KnownLayouts
+func adapterForRoot(agent, root string) adapters.Adapter {
+	switch agent {
+	case "codex":
+		return adapters.NewCodexAdapter(root)
+	case "xdcode":
+		return adapters.NewXDCodeAdapter(root)
+	case "claude":
+		return adapters.NewClaudeAdapter(root)
+	case "gemini":
+		return adapters.NewGeminiAdapter(root)
+	case "agy":
+		return adapters.NewAgyAdapter(root, func(path string, hasWAL bool) (map[string]model.AgyConversationMeta, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			return storage.ReadAgyConversationSummaries(ctx, path, hasWAL)
+		})
+	case "pi":
+		return adapters.NewPiAdapter(root)
+	case "dsh":
+		return adapters.NewDshAdapter(root)
+	default:
+		return adapters.NewGenericAdapter(root, agent)
 	}
-	merged := make(map[string][]string, len(base)+len(extraRoots))
-	for ag, roots := range base {
-		merged[ag] = append(merged[ag], roots...)
-	}
-	for ag, roots := range extraRoots {
-		norm := strings.ToLower(strings.TrimSpace(ag))
-		if norm != "" {
-			merged[norm] = append(merged[norm], roots...)
-		}
-	}
-
-	agents := make([]string, 0, len(merged))
-	for ag := range merged {
-		agents = append(agents, ag)
-	}
-	sort.Strings(agents)
-
-	agyReader := func(dbPath string, hasWAL bool) (map[string]model.AgyConversationMeta, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		return storage.ReadAgyConversationSummaries(ctx, dbPath, hasWAL)
-	}
-
-	for _, ag := range agents {
-		for _, root := range merged[ag] {
-			switch ag {
-			case "codex":
-				out = append(out, adapters.NewCodexAdapter(root))
-			case "xdcode":
-				out = append(out, adapters.NewXDCodeAdapter(root))
-			case "claude":
-				out = append(out, adapters.NewClaudeAdapter(root))
-			case "gemini":
-				out = append(out, adapters.NewGeminiAdapter(root))
-			case "agy":
-				out = append(out, adapters.NewAgyAdapter(root, agyReader))
-			case "pi":
-				out = append(out, adapters.NewPiAdapter(root))
-			case "dsh":
-				out = append(out, adapters.NewDshAdapter(root))
-			default:
-				out = append(out, adapters.NewGenericAdapter(root, ag))
-			}
-		}
-	}
-	return out
 }
 
 // Snapshot returns a thread-safe copy of the latest indexer status.
@@ -144,6 +154,7 @@ func (idx *Indexer) Snapshot() model.IndexerStatus {
 	defer idx.mu.RUnlock()
 	out := idx.status
 	out.DetectedAgents = append([]string(nil), idx.status.DetectedAgents...)
+	out.RootErrors = append([]model.RootError{}, idx.status.RootErrors...)
 	return out
 }
 
@@ -192,10 +203,23 @@ type plannedSource struct {
 
 // RunOnce executes one isolated discovery, plan, and ingest cycle across all adapters.
 func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, error) {
+	idx.cycleMu.Lock()
+	defer idx.cycleMu.Unlock()
 	cycleStart := time.Now()
 	var stats model.CycleStats
+	var rootErrors []model.RootError
+	if !idx.customAdapters && (full || idx.accounts == nil) {
+		idx.accountErrors = idx.refreshAccounts(ctx)
+	}
+	rootErrors = append(rootErrors, idx.accountErrors...)
 
-	pairs, dupes := idx.collectSources(full)
+	pairs, dupes, discoverErrors := idx.collectSources(full)
+	rootErrors = append(rootErrors, discoverErrors...)
+	if full {
+		if err := idx.backfillOwners(ctx, pairs); err != nil {
+			rootErrors = append(rootErrors, rootError(idx.currentAccount, "observatory.db", "attribution", err))
+		}
+	}
 	stats.Discovered = len(pairs)
 	stats.Duplicates = dupes
 	stats.DiscoverMS = roundedMS(time.Since(cycleStart))
@@ -208,6 +232,10 @@ func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, e
 
 	ingestStart := time.Now()
 	var errMsgs []string
+	for _, rootErr := range rootErrors {
+		errMsgs = append(errMsgs, rootErr.Path+": "+rootErr.Message)
+		stats.Failures++
+	}
 	for _, item := range toIndex {
 		if ctx.Err() != nil {
 			break
@@ -216,6 +244,7 @@ func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, e
 			stats.Failures++
 			errMsgs = append(errMsgs, item.plan.Source.Identity+": "+err.Error())
 			idx.recordFailure(ctx, item.plan.Source.Identity, err)
+			rootErrors = append(rootErrors, sourceError(item.plan.Source, "ingest", err))
 			continue
 		}
 		stats.Indexed++
@@ -224,13 +253,22 @@ func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, e
 		stats.Failures++
 		errMsgs = append(errMsgs, pf.identity+": "+pf.err.Error())
 		idx.recordFailure(ctx, pf.identity, pf.err)
+		rootErrors = append(rootErrors, sourceError(pf.source, "plan", pf.err))
 	}
 	lastErrMsg := strings.Join(errMsgs, "; ")
 	stats.IngestMS = roundedMS(time.Since(ingestStart))
 	stats.CycleMS = roundedMS(time.Since(cycleStart))
 	stats.Finished = true
 
-	detected := discovery.DetectedAgents(idx.extraRoots, idx.layouts)
+	detectedSet := make(map[string]bool)
+	for _, pair := range pairs {
+		detectedSet[pair.desc.Agent] = true
+	}
+	detected := make([]string, 0, len(detectedSet))
+	for agent := range detectedSet {
+		detected = append(detected, agent)
+	}
+	sort.Strings(detected)
 	nowStr := model.FormatUTC(time.Now())
 
 	var notifyErr string
@@ -239,6 +277,7 @@ func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, e
 	idx.status.ActiveSessions = stats.Discovered
 	idx.status.DetectedAgents = detected
 	idx.status.LastCycle = stats
+	idx.status.RootErrors = rootErrors
 	if stats.Failures == 0 {
 		idx.status.LastSuccessAt = nowStr
 		idx.status.LastError = ""
@@ -262,12 +301,22 @@ func (idx *Indexer) RunOnce(ctx context.Context, full bool) (model.CycleStats, e
 	if notifyErr != "" && onErr != nil {
 		onErr(stats, notifyErr)
 	}
+	currentErrors := make(map[string]bool)
+	for _, rootErr := range rootErrors {
+		key := fmt.Sprintf("%v|%s|%s|%s|%s", uidValue(rootErr.UID), rootErr.Username, rootErr.Path, rootErr.Stage, rootErr.Message)
+		currentErrors[key] = true
+		if !idx.lastRootErrors[key] && idx.onRootError != nil {
+			idx.onRootError(rootErr)
+		}
+	}
+	idx.lastRootErrors = currentErrors
 
 	return stats, nil
 }
 
-func (idx *Indexer) collectSources(full bool) ([]discoveredSource, int) {
+func (idx *Indexer) collectSources(full bool) ([]discoveredSource, int, []model.RootError) {
 	var pairs []discoveredSource
+	var rootErrors []model.RootError
 	seenIDs := make(map[string]bool)
 	seenFiles := make(map[string]bool)
 	dupes := 0
@@ -275,7 +324,14 @@ func (idx *Indexer) collectSources(full bool) ([]discoveredSource, int) {
 	for _, ad := range idx.adapters {
 		sources, err := ad.Discover(full)
 		if err != nil {
-			continue
+			if owned, ok := ad.(*ownedAdapter); ok {
+				rootErrors = append(rootErrors, rootError(owned.owner, owned.root, "discover", err))
+			}
+		}
+		if owned, ok := ad.(*ownedAdapter); ok {
+			for _, failure := range owned.discoveryErrors() {
+				rootErrors = append(rootErrors, rootError(owned.owner, failure.Path, "discover", failure.Err))
+			}
 		}
 		for _, src := range sources {
 			canonical := strings.TrimSuffix(src.Path, ".zst")
@@ -291,10 +347,11 @@ func (idx *Indexer) collectSources(full bool) ([]discoveredSource, int) {
 			pairs = append(pairs, discoveredSource{adapter: ad, desc: src})
 		}
 	}
-	return pairs, dupes
+	return pairs, dupes, rootErrors
 }
 
 type planFailure struct {
+	source   adapters.SourceDescriptor
 	identity string
 	err      error
 }
@@ -339,7 +396,7 @@ func (idx *Indexer) planSources(ctx context.Context, pairs []discoveredSource, f
 		if err == nil {
 			cpPtr = &cp
 		} else if !errors.Is(err, storage.ErrNotFound) {
-			failures = append(failures, planFailure{identity: pair.desc.Identity, err: err})
+			failures = append(failures, planFailure{identity: pair.desc.Identity, source: pair.desc, err: err})
 			continue
 		}
 
@@ -357,7 +414,7 @@ func (idx *Indexer) planSources(ctx context.Context, pairs []discoveredSource, f
 		plan, planErr := pair.adapter.Plan(pair.desc, cpPtr)
 		if planErr != nil {
 			idx.dropSettled(pair.desc.Identity)
-			failures = append(failures, planFailure{identity: pair.desc.Identity, err: planErr})
+			failures = append(failures, planFailure{identity: pair.desc.Identity, source: pair.desc, err: planErr})
 			continue
 		}
 		if plan.Action == adapters.PlanUnchanged {
@@ -405,7 +462,9 @@ func (idx *Indexer) ingestOne(ctx context.Context, ad adapters.Adapter, plan ada
 	nowStr := model.FormatUTC(time.Now())
 	return idx.store.WithWriterTx(ctx, func(tx *sql.Tx) error {
 		sess := parsed.Session
-		if linkErr := linkWorkspaceTx(ctx, tx, idx.store, &sess, nowStr); linkErr != nil {
+		sess.SourceUID = plan.Source.SourceUID
+		sess.SourceUser = plan.Source.SourceUser
+		if linkErr := linkWorkspaceTx(ctx, tx, idx.store, &sess, plan.Source.SourceHome, nowStr); linkErr != nil {
 			return linkErr
 		}
 		if err := idx.store.UpsertSessionTx(ctx, tx, sess); err != nil {
@@ -437,7 +496,7 @@ func (idx *Indexer) ingestOne(ctx context.Context, ad adapters.Adapter, plan ada
 		if err != nil {
 			return err
 		}
-		if linkErr := linkWorkspaceTx(ctx, tx, idx.store, &projectedSess, nowStr); linkErr != nil {
+		if linkErr := linkWorkspaceTx(ctx, tx, idx.store, &projectedSess, plan.Source.SourceHome, nowStr); linkErr != nil {
 			return linkErr
 		}
 		if err := idx.store.UpsertSessionTx(ctx, tx, projectedSess); err != nil {
@@ -445,6 +504,33 @@ func (idx *Indexer) ingestOne(ctx context.Context, ad adapters.Adapter, plan ada
 		}
 		if err := idx.store.ReplaceSessionProjectionTx(ctx, tx, projectedSess.ID, proj); err != nil {
 			return err
+		}
+		sourceID := "source-" + projectedSess.ID
+		if err := idx.store.UpsertLocalDataSourceTx(ctx, tx, model.LocalDataSource{
+			ID: sourceID, Agent: projectedSess.Agent, SourceKind: projectedSess.SourceKind,
+			SourceIdentity: projectedSess.SourceIdentity, SourcePath: discovery.CachedResolve(plan.Source.Path), SourceFormat: projectedSess.SourceFormat,
+			SourceUID: projectedSess.SourceUID, SourceUser: projectedSess.SourceUser,
+			ParserVersion: ad.ParserVersion(), Status: "indexed", RecordCount: int64(len(allEvents)), ByteSize: projectedSess.FileSize,
+			CoverageStartedAt: projectedSess.StartTime, CoverageEndedAt: projectedSess.LastActivityAt,
+			LastAttemptAt: &nowStr, LastSuccessAt: &nowStr, CursorJSON: parsed.CursorJSON, FingerprintJSON: parsed.FingerprintJSON,
+			CreatedAt: projectedSess.CreatedAt, UpdatedAt: nowStr,
+		}); err != nil {
+			return err
+		}
+		sourceID, err = idx.store.LocalSourceIDByPathTx(ctx, tx, discovery.CachedResolve(plan.Source.Path))
+		if err != nil {
+			return err
+		}
+		if err := idx.store.DeleteSourceThreadEdgesTx(ctx, tx, sourceID); err != nil {
+			return err
+		}
+		if projectedSess.ParentSessionID != nil && *projectedSess.ParentSessionID != "" {
+			if err := idx.store.UpsertThreadEdgeTx(ctx, tx, model.ThreadEdge{
+				ID: "rollout-edge:" + sourceID, SourceID: sourceID, ParentThreadID: *projectedSess.ParentSessionID,
+				ChildThreadID: projectedSess.ThreadID, Status: "observed", EventTime: projectedSess.StartTime, CreatedAt: nowStr,
+			}); err != nil {
+				return err
+			}
 		}
 
 		cp := model.IndexCheckpoint{

@@ -35,7 +35,7 @@ func controlEndpoint(dataDir string) string {
 	if len(primary) < 100 {
 		return primary
 	}
-	return filepath.Join("/tmp", fmt.Sprintf("agobs-%d", os.Getuid()), "c-"+config.DataDirHash(clean)+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("agobs-%d", os.Geteuid()), "c-"+config.DataDirHash(clean)+".sock")
 }
 
 func listenControl(dataDir string) (net.Listener, string, error) {
@@ -44,8 +44,8 @@ func listenControl(dataDir string) (net.Listener, string, error) {
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, "", fmt.Errorf("create socket dir: %w", err)
 	}
-	if err := os.Chmod(sockDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("chmod socket dir: %w", err)
+	if err := config.PrivateDirectory(sockDir, true); err != nil {
+		return nil, "", err
 	}
 
 	if _, err := os.Stat(sockPath); err == nil {
@@ -72,6 +72,9 @@ func listenControl(dataDir string) (net.Listener, string, error) {
 
 func dialControl(ctx context.Context, dataDir string) (net.Conn, error) {
 	sockPath := controlEndpoint(dataDir)
+	if err := config.PrivateDirectory(filepath.Dir(sockPath), false); err != nil {
+		return nil, err
+	}
 	d := net.Dialer{Timeout: 800 * time.Millisecond}
 	return d.DialContext(ctx, "unix", sockPath)
 }

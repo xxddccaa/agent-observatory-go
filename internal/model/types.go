@@ -22,9 +22,12 @@ func ParseUTC(raw string) (time.Time, error) {
 }
 
 type MetaResponse struct {
-	App         string `json:"app"`
-	Version     string `json:"version"`
-	DataDirHash string `json:"data_dir_hash"`
+	App            string `json:"app"`
+	Version        string `json:"version"`
+	DataDirHash    string `json:"data_dir_hash"`
+	CollectionMode string `json:"collection_mode"`
+	RunUID         *int64 `json:"run_uid"`
+	RunUser        string `json:"run_user"`
 }
 
 type LiveHealth struct {

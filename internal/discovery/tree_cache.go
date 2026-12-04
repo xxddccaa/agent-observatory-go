@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,6 +46,31 @@ type TreeCache struct {
 	builtAt     time.Time
 	validatedAt time.Time
 	stats       TreeCacheStats
+	failed      map[string]error
+}
+
+type PathError struct {
+	Path string
+	Err  error
+}
+
+func (tc *TreeCache) Errors() []PathError {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	errors := make([]PathError, 0, len(tc.failed))
+	for path, cause := range tc.failed {
+		errors = append(errors, PathError{Path: path, Err: cause})
+	}
+	sort.Slice(errors, func(first, second int) bool { return errors[first].Path < errors[second].Path })
+	return errors
+}
+
+func (tc *TreeCache) recordError(path string, cause error) {
+	if errors.Is(cause, os.ErrNotExist) {
+		delete(tc.failed, path)
+	} else {
+		tc.failed[path] = cause
+	}
 }
 
 // NewTreeCache creates a directory tree cache for root matching basename pattern.
@@ -58,6 +84,7 @@ func NewTreeCache(root, pattern string, clock func() time.Time) *TreeCache {
 		clock:      clock,
 		dirs:       make(map[string]*dirEntry),
 		structural: make(map[string]bool),
+		failed:     make(map[string]error),
 	}
 }
 
@@ -80,6 +107,16 @@ func (tc *TreeCache) Glob(full bool) []string {
 		validate := full || now.Sub(tc.validatedAt) >= defaultValidateInterval
 		tc.refresh(now, validate)
 	}
+	if full && len(tc.failed) > 0 {
+		paths := make([]string, 0, len(tc.failed))
+		for path := range tc.failed {
+			paths = append(paths, path)
+		}
+		for _, path := range paths {
+			tc.scanTree(path, now)
+		}
+		tc.recomputeStructural()
+	}
 
 	if tc.cached == nil {
 		out := make([]string, 0)
@@ -96,6 +133,7 @@ func (tc *TreeCache) Glob(full bool) []string {
 
 func (tc *TreeCache) rebuild(now time.Time) {
 	tc.dirs = make(map[string]*dirEntry)
+	tc.failed = make(map[string]error)
 	tc.scanTree(tc.root, now)
 	tc.recomputeStructural()
 	tc.builtAt = now
@@ -130,6 +168,7 @@ func (tc *TreeCache) refresh(now time.Time, validate bool) {
 		tc.stats.Checked++
 		info, err := os.Stat(path)
 		if err != nil {
+			tc.recordError(path, err)
 			tc.drop(path)
 			changed = true
 			continue
@@ -194,7 +233,11 @@ func (tc *TreeCache) scanTree(top string, now time.Time) {
 		stack = stack[:len(stack)-1]
 
 		info, err := os.Stat(path)
-		if err != nil || !info.IsDir() {
+		if err != nil {
+			tc.recordError(path, err)
+			continue
+		}
+		if !info.IsDir() {
 			continue
 		}
 		listing := tc.listDir(path, info, now)
@@ -214,8 +257,10 @@ func (tc *TreeCache) scanTree(top string, now time.Time) {
 func (tc *TreeCache) listDir(path string, info os.FileInfo, now time.Time) *dirEntry {
 	entries, err := os.ReadDir(path)
 	if err != nil {
+		tc.recordError(path, err)
 		return nil
 	}
+	delete(tc.failed, path)
 	var subdirs []string
 	var matches []string
 	for _, item := range entries {

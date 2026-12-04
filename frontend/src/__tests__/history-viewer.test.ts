@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   exportSession,
   listHistory,
+  listSessionUsers,
   searchSession,
   sessionActivityAt,
   sessionStatus,
@@ -96,6 +97,15 @@ describe("sessionActivityAt", () => {
 });
 
 describe("listHistory", () => {
+
+  it("serializes UID zero and fetches historical users", async () => {
+    const fetchMock = stubFetch({ sessions: [], next_cursor: null });
+    await listHistory({ sourceUid: 0 });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/sessions?source_uid=0");
+    fetchMock.mockResolvedValue(jsonResponse({ users: [{ uid: 0, username: "root", session_count: 1 }] }));
+    await expect(listSessionUsers()).resolves.toEqual({ users: [{ uid: 0, username: "root", session_count: 1 }] });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/sessions/users");
+  });
   it("serializes agent with search and cursor pagination", async () => {
     const fetchMock = stubFetch({ sessions: [], next_cursor: null });
     await listHistory({

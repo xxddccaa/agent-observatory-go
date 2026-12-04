@@ -49,14 +49,36 @@ irm https://raw.githubusercontent.com/xxddccaa/agent-observatory-go/main/scripts
 ```sh
 aobs                        # 后台单实例启动并自动在浏览器打开 Web UI（默认 127.0.0.1:8125）
 aobs --no-open              # 仅后台启动，不自动打开浏览器
-aobs status                 # 查看 PID、监听地址、URL 与日志路径
+aobs --port 9123            # 精确监听 9123，占用即报错
+aobs --port 0               # 让内核选择空闲端口
+aobs status --json          # 查看实际端口、采集模式、运行账号和 URL
 aobs stop                   # 优雅停机
 aobs index --once           # 单次全量增量扫描入库并退出
 aobs --foreground --no-open # 前台调试运行
 aobs version                # 打印当前版本号
 ```
 
-若默认端口被其他程序占用，自动探测 `/api/meta` 与 `X-Agent-Observatory-Service` 头：同软件实例直接复用并打开浏览器，其他程序占用则自动 `+1` 顺延最多 20 个端口。
+`--port` 只用于启动，接受十进制 `0..65535`，沿用 `AGENT_OBS_LISTEN` 或 `AGENT_OBS_HOST` 配置的主机。显式同时传 `--listen` 和 `--port` 会以退出码 2 报错。已有同库实例使用其他固定端口时，先 `aobs stop` 再改端口。
+
+省略 `--port` 时，监听地址仍来自 `--listen` 或环境配置。端口被占用会探测 `/api/meta` 和服务响应头，只有数据目录、有效 UID、采集模式匹配的实例才可复用。其他服务占用时，最多向后尝试 20 个端口。
+
+## Linux 全用户采集
+
+**全用户模式无登录，本机其他用户也能访问所有已采集的会话。** 此模式只允许 Linux 有效 UID 0，只监听回环地址。History 的用户筛选只改变查询结果。macOS 和 Windows 使用个人模式。
+
+以下命令假设可执行文件已由管理员安装到 `/usr/local/bin/aobs`。
+
+```sh
+sudo /usr/local/bin/aobs --all-users --port 9123 --no-open
+sudo /usr/local/bin/aobs status --all-users --json
+sudo /usr/local/bin/aobs stop --all-users
+sudo /usr/local/bin/aobs index --all-users --once
+```
+
+- Linux 个人模式使用有效 UID 对应的账号 home。root 默认只采集 root。显式启用 `--all-users` 后，每个完整周期通过系统 `getent passwd` 重新发现账号，包括非标准 home 和不可登录账号。回退 `/etc/passwd` 时会提示 LDAP、SSSD 等目录服务的账号可能缺失。
+- 相同 home 归最低 UID。`AGENT_OBS_EXTRA_ROOTS` 在全用户模式按目录实际所有者归属，无法确认时跳过。账号或目录消失后仍可在 History 查询已入库会话。未知归属显示“未识别”。
+- 全用户库位于 root 账号 home 的 `.agent-observatory-go/all-users/observatory.db`。首次启动若默认目标库尚不存在，会从 root 个人库创建含已提交 WAL 数据的只读快照。迁移成功后才安装新库，原个人库可继续独立使用。
+- 显式 `--data-dir` 或 `AGENT_OBS_HOME` 使用独立目录。已有库须匹配采集模式和运行 UID，无身份的旧库会被拒绝。Unix 输出目录须由运行账号所有，目录权限为 `0700`，数据库、日志和控制套接字为 `0600`。
 
 ## 本地开发与校验
 
@@ -65,6 +87,8 @@ go vet ./...
 go test -race ./...
 cd frontend && npm ci && LC_ALL=C.UTF-8 TZ=UTC npm run check && npm run build
 ```
+
+从仓库根目录运行 `go test -tags=docker -count=1 -run '^TestLinuxAllUsersDocker$' -v ./internal/app` 可复验 Linux 真实账号、WAL 快照、目录拒读、动态发现和原文件哈希。默认镜像为 `ubuntu:24.04`，可用 `AGENT_OBS_LINUX_TEST_IMAGE` 指定本地 Ubuntu 镜像。
 
 macOS 开发后一键重编、安装到 `~/.local/bin/{agent-observatory,aobs}`、重启旧守护进程并打开浏览器：
 

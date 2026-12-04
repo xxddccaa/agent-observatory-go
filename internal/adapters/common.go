@@ -395,10 +395,10 @@ func parseJSONMap(raw string) map[string]any {
 }
 
 type appendPlanOpts struct {
-	extraFP             map[string]any
-	checkPath           bool
-	checkPrefix         bool
-	rebuildOnSameSize   bool
+	extraFP           map[string]any
+	checkPath         bool
+	checkPrefix       bool
+	rebuildOnSameSize bool
 }
 
 func planAppendJSONL(src SourceDescriptor, cp *model.IndexCheckpoint, parserVersion string, opts appendPlanOpts) (SourcePlan, error) {

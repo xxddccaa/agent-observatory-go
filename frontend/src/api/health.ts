@@ -41,3 +41,16 @@ export function getReadyHealth(): Promise<ReadyHealth> {
 export function getHealth(): Promise<ReadyHealth> {
   return getReadyHealth();
 }
+
+export interface Meta {
+  app: string;
+  version: string;
+  data_dir_hash: string;
+  collection_mode: "personal" | "all-users";
+  run_uid: number | null;
+  run_user: string;
+}
+
+export function getMeta(): Promise<Meta> {
+  return get<Meta>("/api/meta");
+}

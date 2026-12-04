@@ -41,7 +41,7 @@ var classCache = &workspaceClassCache{
 }
 
 // NormalizeCWD normalizes an execution directory to an absolute cleaned path.
-func NormalizeCWD(raw *string) string {
+func NormalizeCWD(raw *string, home string) string {
 	if raw == nil {
 		return ""
 	}
@@ -50,7 +50,7 @@ func NormalizeCWD(raw *string) string {
 		return ""
 	}
 	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home != "" {
 			trimmed = filepath.Join(home, trimmed[2:])
 		}
 	}
@@ -136,8 +136,8 @@ func classifyWorkspaceUncached(normalizedPath string) (string, string) {
 	return "unknown", "low"
 }
 
-func linkWorkspaceTx(ctx context.Context, tx *sql.Tx, store *storage.Store, sess *model.AgentSession, nowStr string) error {
-	normalized := NormalizeCWD(sess.CWD)
+func linkWorkspaceTx(ctx context.Context, tx *sql.Tx, store *storage.Store, sess *model.AgentSession, home, nowStr string) error {
+	normalized := NormalizeCWD(sess.CWD, home)
 	if normalized == "" {
 		sess.CWD = nil
 		return nil

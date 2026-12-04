@@ -62,7 +62,7 @@ func (s *Store) UpsertSessionTx(ctx context.Context, tx *sql.Tx, sess model.Agen
 			parser_version, file_size, file_mtime_ns, file_sha256,
 			last_indexed_offset, last_indexed_line, projected_event_index,
 			index_status, last_error, start_time, end_time, last_activity_at,
-			created_at, updated_at
+			created_at, updated_at, source_uid, source_user
 		) VALUES (
 			?, ?, ?, ?,
 			?, ?, ?,
@@ -75,9 +75,11 @@ func (s *Store) UpsertSessionTx(ctx context.Context, tx *sql.Tx, sess model.Agen
 			?, ?, ?, ?,
 			?, ?, ?,
 			?, ?, ?, ?, ?,
-			?, ?
+			?, ?, ?, ?
 		)
 		ON CONFLICT(source_identity) DO UPDATE SET
+			source_uid = COALESCE(excluded.source_uid, agent_sessions.source_uid),
+			source_user = COALESCE(excluded.source_user, agent_sessions.source_user),
 			agent = excluded.agent,
 			source_kind = excluded.source_kind,
 			rollout_path = excluded.rollout_path,
@@ -138,7 +140,7 @@ func (s *Store) UpsertSessionTx(ctx context.Context, tx *sql.Tx, sess model.Agen
 		sess.LastIndexedOffset, sess.LastIndexedLine, sess.ProjectedEventIndex,
 		defaultString(sess.IndexStatus, "discovered"), sess.LastError,
 		sess.StartTime, sess.EndTime, sess.LastActivityAt,
-		sess.CreatedAt, sess.UpdatedAt,
+		sess.CreatedAt, sess.UpdatedAt, sess.SourceUID, sess.SourceUser,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert agent_session %s: %w", sess.ID, err)
@@ -224,13 +226,15 @@ func (s *Store) GetCheckpointByIdentity(ctx context.Context, sourceIdentity stri
 // GetSessionByIdentity fetches an indexed agent_sessions row by canonical source_identity.
 func (s *Store) GetSessionByIdentity(ctx context.Context, sourceIdentity string) (model.AgentSession, error) {
 	var (
-		sess                                                    model.AgentSession
+		sess                                                       model.AgentSession
 		rolloutPath, rolloutReal, sourcePath, rolloutComp, srcComp sql.NullString
-		wsID, cwd, gitBranch, orig, cliVer, modelName           sql.NullString
-		threadName, aiTitle, dispTitle, approval                sql.NullString
-		parentID, histBase, sha256Str, lastErr                  sql.NullString
-		startT, endT, lastAct                                   sql.NullString
-		ongoingInt, archivedInt, subInt                         int
+		wsID, cwd, gitBranch, orig, cliVer, modelName              sql.NullString
+		threadName, aiTitle, dispTitle, approval                   sql.NullString
+		parentID, histBase, sha256Str, lastErr                     sql.NullString
+		startT, endT, lastAct                                      sql.NullString
+		ongoingInt, archivedInt, subInt                            int
+		sourceUID                                                  sql.NullInt64
+		sourceUser                                                 sql.NullString
 	)
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT
@@ -245,7 +249,7 @@ func (s *Store) GetSessionByIdentity(ctx context.Context, sourceIdentity string)
 			parser_version, file_size, file_mtime_ns, file_sha256,
 			last_indexed_offset, last_indexed_line, projected_event_index,
 			index_status, last_error, start_time, end_time, last_activity_at,
-			created_at, updated_at
+			created_at, updated_at, source_uid, source_user
 		FROM agent_sessions
 		WHERE source_identity = ?
 	`, sourceIdentity).Scan(
@@ -260,7 +264,7 @@ func (s *Store) GetSessionByIdentity(ctx context.Context, sourceIdentity string)
 		&sess.ParserVersion, &sess.FileSize, &sess.FileMtimeNs, &sha256Str,
 		&sess.LastIndexedOffset, &sess.LastIndexedLine, &sess.ProjectedEventIndex,
 		&sess.IndexStatus, &lastErr, &startT, &endT, &lastAct,
-		&sess.CreatedAt, &sess.UpdatedAt,
+		&sess.CreatedAt, &sess.UpdatedAt, &sourceUID, &sourceUser,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.AgentSession{}, ErrNotFound
@@ -293,6 +297,8 @@ func (s *Store) GetSessionByIdentity(ctx context.Context, sourceIdentity string)
 	sess.StartTime = nullStrPtr(startT)
 	sess.EndTime = nullStrPtr(endT)
 	sess.LastActivityAt = nullStrPtr(lastAct)
+	sess.SourceUID = nullInt64Ptr(sourceUID)
+	sess.SourceUser = nullStrPtr(sourceUser)
 	return sess, nil
 }
 
@@ -531,12 +537,15 @@ func (s *Store) UpsertLocalDataSourceTx(ctx context.Context, tx *sql.Tx, src mod
 			status, record_count, byte_size,
 			coverage_started_at, coverage_ended_at, backfill_cutoff_at,
 			last_attempt_at, last_success_at, last_error_kind, last_error,
-			cursor_json, fingerprint_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(source_path) DO UPDATE SET
+			cursor_json, fingerprint_json, created_at, updated_at, source_uid, source_user
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO UPDATE SET
+			source_uid = COALESCE(excluded.source_uid, local_data_sources.source_uid),
+			source_user = COALESCE(excluded.source_user, local_data_sources.source_user),
 			agent = excluded.agent,
 			source_kind = excluded.source_kind,
 			source_identity = excluded.source_identity,
+			source_path = excluded.source_path,
 			source_format = excluded.source_format,
 			parser_version = excluded.parser_version,
 			status = excluded.status,
@@ -559,7 +568,7 @@ func (s *Store) UpsertLocalDataSourceTx(ctx context.Context, tx *sql.Tx, src mod
 		src.CoverageStartedAt, src.CoverageEndedAt, src.BackfillCutoffAt,
 		src.LastAttemptAt, src.LastSuccessAt, src.LastErrorKind, src.LastError,
 		defaultJSON(src.CursorJSON), defaultJSON(src.FingerprintJSON),
-		src.CreatedAt, src.UpdatedAt,
+		src.CreatedAt, src.UpdatedAt, src.SourceUID, src.SourceUser,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert local_data_source %s: %w", src.SourcePath, err)
@@ -621,8 +630,7 @@ func (s *Store) UpsertThreadEdgeTx(ctx context.Context, tx *sql.Tx, edge model.T
 		INSERT INTO thread_edges (
 			id, source_id, parent_thread_id, child_thread_id, status, event_time, metadata_json, created_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(parent_thread_id, child_thread_id) DO UPDATE SET
-			source_id = excluded.source_id,
+		ON CONFLICT(source_id, parent_thread_id, child_thread_id) DO UPDATE SET
 			status = excluded.status,
 			event_time = excluded.event_time,
 			metadata_json = excluded.metadata_json

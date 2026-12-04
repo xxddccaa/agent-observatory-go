@@ -35,6 +35,10 @@
     </aside>
 
     <div class="shell__content">
+      <aside v-if="metadata?.collection_mode === 'all-users'" class="collection-warning" role="alert">
+        <strong>全用户采集</strong>
+        <span>无登录，本机其他用户也能访问。用户筛选不是权限控制。</span>
+      </aside>
       <aside v-if="healthProblem" class="health-banner" role="status">
         <div>
           <strong>{{ healthProblem.title }}</strong>
@@ -63,7 +67,7 @@ import {
   ServerCog,
   Telescope,
 } from "@lucide/vue";
-import { getReadyHealth, type ReadyHealth } from "../api/health";
+import { getMeta, getReadyHealth, type Meta, type ReadyHealth } from "../api/health";
 
 const route = useRoute();
 
@@ -96,6 +100,7 @@ const online = ref(false);
 const envLabel = ref("connecting…");
 const envTitle = ref("Checking API health…");
 const readiness = ref<ReadyHealth | null>(null);
+const metadata = ref<Meta | null>(null);
 const apiOffline = ref(false);
 let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -121,8 +126,10 @@ const healthProblem = computed(() => {
 });
 
 async function tick() {
-  try {
-    const health = await getReadyHealth();
+  const [healthResult, metaResult] = await Promise.allSettled([getReadyHealth(), getMeta()]);
+  if (metaResult.status === "fulfilled") metadata.value = metaResult.value;
+  if (healthResult.status === "fulfilled") {
+    const health = healthResult.value;
     readiness.value = health;
     apiOffline.value = false;
     online.value = health.status === "ok";
@@ -130,7 +137,7 @@ async function tick() {
     envTitle.value = Object.entries(health.components)
       .map(([name, component]) => `${name} ${component.status}`)
       .join(" · ");
-  } catch {
+  } else {
     readiness.value = null;
     apiOffline.value = true;
     online.value = false;
@@ -149,6 +156,16 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.collection-warning {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 12px 22px;
+  color: var(--warn);
+  background: var(--warn-weak);
+  border-bottom: 1px solid var(--warn);
+  font-size: 13px;
+}
 .shell {
   min-height: 100dvh;
   display: grid;

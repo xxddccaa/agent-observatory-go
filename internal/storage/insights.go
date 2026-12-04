@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -424,16 +426,20 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 		args = append(args, filters.Model, filters.Model)
 	}
 	if filters.Agent != "" {
-		clauses = append(clauses, `(cs.agent = ? OR ps.agent = ?)`)
-		args = append(args, filters.Agent, filters.Agent)
+		clauses = append(clauses, `ds.agent = ?`)
+		args = append(args, filters.Agent)
 	}
 	args = append(args, maxInsightsAgentEdges+1)
 
 	rows, err := s.reader.QueryContext(ctx, fmt.Sprintf(`
-		SELECT e.id, e.source_id, e.parent_thread_id, e.child_thread_id, e.status, e.event_time, e.metadata_json, e.created_at
+		SELECT DISTINCT e.id, e.source_id, e.parent_thread_id, e.child_thread_id, e.status, e.event_time, e.metadata_json, e.created_at,
+			ds.source_uid, ds.source_user, ds.agent
 		FROM thread_edges e
-		LEFT JOIN agent_sessions cs ON cs.thread_id = e.child_thread_id
-		LEFT JOIN agent_sessions ps ON ps.thread_id = e.parent_thread_id
+		JOIN local_data_sources ds ON ds.id=e.source_id
+		LEFT JOIN agent_sessions cs ON cs.thread_id=e.child_thread_id AND cs.agent=ds.agent AND cs.source_uid IS ds.source_uid
+			AND (ds.source_uid IS NOT NULL OR (cs.source_user IS NOT NULL AND cs.source_user=ds.source_user) OR cs.source_identity=ds.source_identity)
+		LEFT JOIN agent_sessions ps ON ps.thread_id=e.parent_thread_id AND ps.agent=ds.agent AND ps.source_uid IS ds.source_uid
+			AND (ds.source_uid IS NOT NULL OR (ps.source_user IS NOT NULL AND ps.source_user=ds.source_user) OR ps.source_identity=ds.source_identity)
 		WHERE %s
 		ORDER BY %s ASC, e.id ASC
 		LIMIT ?
@@ -445,14 +451,17 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 
 	edges := []model.ThreadEdge{}
 	threadSet := map[string]struct{}{}
+	nodeScopes := make(map[string]model.AgentNode)
 	truncated := false
 	for rows.Next() {
+		var sourceUID sql.NullInt64
+		var sourceUser sql.NullString
 		var (
 			edge     model.ThreadEdge
 			evTime   sql.NullString
 			metaJSON string
 		)
-		if scanErr := rows.Scan(&edge.ID, &edge.SourceID, &edge.ParentThreadID, &edge.ChildThreadID, &edge.Status, &evTime, &metaJSON, &edge.CreatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&edge.ID, &edge.SourceID, &edge.ParentThreadID, &edge.ChildThreadID, &edge.Status, &evTime, &metaJSON, &edge.CreatedAt, &sourceUID, &sourceUser, &edge.Agent); scanErr != nil {
 			return model.InsightsAgents{}, scanErr
 		}
 		if len(edges) >= maxInsightsAgentEdges {
@@ -461,6 +470,15 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 		}
 		edge.EventTime = nullStrPtr(evTime)
 		edge.MetadataJSON = json.RawMessage(defaultJSON(metaJSON))
+		edge.SourceUID = nullInt64Ptr(sourceUID)
+		edge.SourceUser = nullStrPtr(sourceUser)
+		edge.SourceNodeID = threadGraphID(edge.SourceUID, edge.SourceUser, edge.Agent, edge.ParentThreadID, edge.SourceID)
+		edge.TargetNodeID = threadGraphID(edge.SourceUID, edge.SourceUser, edge.Agent, edge.ChildThreadID, edge.SourceID)
+		for _, thread := range []string{edge.ParentThreadID, edge.ChildThreadID} {
+			key := threadGraphID(edge.SourceUID, edge.SourceUser, edge.Agent, thread, edge.SourceID)
+			agent := edge.Agent
+			nodeScopes[key] = model.AgentNode{ID: key, ThreadID: thread, SourceUID: edge.SourceUID, SourceUser: edge.SourceUser, Agent: &agent}
+		}
 		edges = append(edges, edge)
 		threadSet[edge.ParentThreadID] = struct{}{}
 		threadSet[edge.ChildThreadID] = struct{}{}
@@ -494,9 +512,12 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 	}
 	byThread := map[string]nodeMeta{}
 	sRows, err := s.reader.QueryContext(ctx, fmt.Sprintf(`
-		SELECT thread_id, id, display_title, ai_title, thread_name, model, agent, workspace_id, is_subagent
-		FROM agent_sessions
-		WHERE thread_id IN (%s)
+		SELECT s.thread_id, s.id, s.display_title, s.ai_title, s.thread_name, s.model, s.agent, s.workspace_id, s.is_subagent,
+			s.source_uid, s.source_user,
+			(SELECT ds.id FROM local_data_sources ds WHERE (ds.source_identity=s.source_identity AND ds.source_identity!='') OR ds.source_path=s.rollout_real_path ORDER BY ds.id LIMIT 1)
+		FROM agent_sessions s
+		WHERE s.thread_id IN (%s)
+		ORDER BY coalesce(s.last_activity_at, s.updated_at) DESC, s.id DESC
 	`, strings.Join(placeholders, ",")), inArgs...)
 	if err != nil {
 		return model.InsightsAgents{}, fmt.Errorf("insights agents sessions: %w", err)
@@ -504,13 +525,15 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 	defer func() { _ = sRows.Close() }()
 
 	for sRows.Next() {
+		var sourceUID sql.NullInt64
+		var sourceUser, sourceScope sql.NullString
 		var (
-			tid, sid, ag                   string
-			dispTitle, aiTitle, thrName    sql.NullString
-			modelName, wsID                sql.NullString
-			subInt                         int
+			tid, sid, ag                string
+			dispTitle, aiTitle, thrName sql.NullString
+			modelName, wsID             sql.NullString
+			subInt                      int
 		)
-		if scanErr := sRows.Scan(&tid, &sid, &dispTitle, &aiTitle, &thrName, &modelName, &ag, &wsID, &subInt); scanErr != nil {
+		if scanErr := sRows.Scan(&tid, &sid, &dispTitle, &aiTitle, &thrName, &modelName, &ag, &wsID, &subInt, &sourceUID, &sourceUser, &sourceScope); scanErr != nil {
 			return model.InsightsAgents{}, scanErr
 		}
 		var title *string
@@ -521,7 +544,14 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 				break
 			}
 		}
-		byThread[tid] = nodeMeta{
+		key := threadGraphID(nullInt64Ptr(sourceUID), nullStrPtr(sourceUser), ag, tid, sourceScope.String)
+		if _, wanted := nodeScopes[key]; !wanted {
+			continue
+		}
+		if _, exists := byThread[key]; exists {
+			continue
+		}
+		byThread[key] = nodeMeta{
 			sessionID:   sid,
 			title:       title,
 			modelName:   nullStrPtr(modelName),
@@ -534,10 +564,15 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 		return model.InsightsAgents{}, err
 	}
 
-	nodes := make([]model.AgentNode, 0, len(threadIDs))
-	for _, tid := range threadIDs {
-		node := model.AgentNode{ThreadID: tid}
-		if info, ok := byThread[tid]; ok {
+	nodeIDs := make([]string, 0, len(nodeScopes))
+	for key := range nodeScopes {
+		nodeIDs = append(nodeIDs, key)
+	}
+	sort.Strings(nodeIDs)
+	nodes := make([]model.AgentNode, 0, len(nodeIDs))
+	for _, key := range nodeIDs {
+		node := nodeScopes[key]
+		if info, ok := byThread[key]; ok {
 			sid := info.sessionID
 			ag := info.agent
 			sub := info.isSubagent
@@ -556,6 +591,22 @@ func (s *Store) GetInsightsAgents(ctx context.Context, filters model.InsightFilt
 		Edges:     edges,
 		Truncated: truncated,
 	}, nil
+}
+
+func threadGraphID(uid *int64, username *string, agent, thread, sourceScope string) string {
+	owner := ""
+	if uid == nil {
+		if username != nil && *username != "" {
+			owner = "user:" + *username
+		} else {
+			owner = "source:" + sourceScope
+		}
+	} else {
+		owner = fmt.Sprintf("uid:%d", *uid)
+	}
+	encoded := fmt.Sprintf("%d:%s%d:%s%d:%s", len(owner), owner, len(agent), agent, len(thread), thread)
+	digest := sha256.Sum256([]byte(encoded))
+	return "thread-" + hex.EncodeToString(digest[:])
 }
 
 // GetInsightsSources lists registered local_data_sources filtered optionally by agent, source_kind, or status.
@@ -584,7 +635,7 @@ func (s *Store) GetInsightsSources(ctx context.Context, agent, sourceKind, statu
 			status, record_count, byte_size,
 			coverage_started_at, coverage_ended_at, backfill_cutoff_at,
 			last_attempt_at, last_success_at, last_error_kind, last_error,
-			cursor_json, fingerprint_json, created_at, updated_at
+			cursor_json, fingerprint_json, created_at, updated_at, source_uid, source_user
 		FROM local_data_sources
 		%s
 		ORDER BY source_kind ASC, source_path ASC
@@ -597,16 +648,18 @@ func (s *Store) GetInsightsSources(ctx context.Context, agent, sourceKind, statu
 	out := []model.LocalDataSource{}
 	for rows.Next() {
 		var (
-			src                          model.LocalDataSource
-			covStart, covEnd, backfill   sql.NullString
-			lastAttempt, lastSucc        sql.NullString
-			errKind, errMsg              sql.NullString
+			src                        model.LocalDataSource
+			covStart, covEnd, backfill sql.NullString
+			lastAttempt, lastSucc      sql.NullString
+			errKind, errMsg            sql.NullString
+			sourceUID                  sql.NullInt64
+			sourceUser                 sql.NullString
 		)
 		if scanErr := rows.Scan(
 			&src.ID, &src.Agent, &src.SourceKind, &src.SourceIdentity, &src.SourcePath,
 			&src.SourceFormat, &src.ParserVersion, &src.Status, &src.RecordCount, &src.ByteSize,
 			&covStart, &covEnd, &backfill, &lastAttempt, &lastSucc, &errKind, &errMsg,
-			&src.CursorJSON, &src.FingerprintJSON, &src.CreatedAt, &src.UpdatedAt,
+			&src.CursorJSON, &src.FingerprintJSON, &src.CreatedAt, &src.UpdatedAt, &sourceUID, &sourceUser,
 		); scanErr != nil {
 			return model.InsightsSources{}, scanErr
 		}
@@ -617,6 +670,8 @@ func (s *Store) GetInsightsSources(ctx context.Context, agent, sourceKind, statu
 		src.LastSuccessAt = nullStrPtr(lastSucc)
 		src.LastErrorKind = nullStrPtr(errKind)
 		src.LastError = nullStrPtr(errMsg)
+		src.SourceUID = nullInt64Ptr(sourceUID)
+		src.SourceUser = nullStrPtr(sourceUser)
 		out = append(out, src)
 	}
 	return model.InsightsSources{Sources: out}, rows.Err()
@@ -650,12 +705,12 @@ func (s *Store) GetSessionTimeline(ctx context.Context, sessionID string, limit 
 	spans := []model.ActivitySpan{}
 	for rows.Next() {
 		var (
-			sp                   model.ActivitySpan
-			evID, srcRecID       sql.NullString
-			threadID, turnID     sql.NullString
-			name, completedAt    sql.NullString
-			durMS                sql.NullInt64
-			metaJSON             string
+			sp                model.ActivitySpan
+			evID, srcRecID    sql.NullString
+			threadID, turnID  sql.NullString
+			name, completedAt sql.NullString
+			durMS             sql.NullInt64
+			metaJSON          string
 		)
 		if scanErr := rows.Scan(
 			&sp.ID, &sp.Agent, &evID, &sp.SourceKind, &srcRecID,
@@ -725,9 +780,9 @@ func (s *Store) ListEvidence(ctx context.Context, filters model.InsightFilters, 
 	items := []model.InsightEvidenceSummary{}
 	for rows.Next() {
 		var (
-			item                             model.InsightEvidenceSummary
-			sessID, tid, turnID, recordedAt  sql.NullString
-			lvl, target, summary             sql.NullString
+			item                            model.InsightEvidenceSummary
+			sessID, tid, turnID, recordedAt sql.NullString
+			lvl, target, summary            sql.NullString
 		)
 		if scanErr := rows.Scan(
 			&item.ID, &item.SourceID, &item.SourceKind, &item.SourceRecordID,

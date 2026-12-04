@@ -50,6 +50,8 @@ func (a *DshAdapter) Kind() string          { return "dsh_jsonl" }
 func (a *DshAdapter) Agent() string         { return "dsh" }
 func (a *DshAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *DshAdapter) DiscoveryErrors() []discovery.PathError { return a.tree.Errors() }
+
 func (a *DshAdapter) WatchPaths(src SourceDescriptor) []string {
 	return []string{src.Path}
 }

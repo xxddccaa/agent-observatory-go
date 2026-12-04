@@ -16,6 +16,9 @@ const sessionActivityExpr = `coalesce(s.last_activity_at, s.end_time, s.start_ti
 
 // ListSessions returns cursor-paginated sessions ordered by activity descending.
 func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter) (model.SessionListResult, error) {
+	if filter.SourceUID != nil && *filter.SourceUID < 0 {
+		return model.SessionListResult{}, ErrInvalidFilter
+	}
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 100
@@ -25,6 +28,10 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 
 	var clauses []string
 	var args []any
+	if filter.SourceUID != nil {
+		clauses = append(clauses, `s.source_uid = ?`)
+		args = append(args, *filter.SourceUID)
+	}
 
 	if !filter.IncludeSubagents {
 		clauses = append(clauses, `s.is_subagent = 0`)
@@ -75,7 +82,7 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 			s.is_ongoing, s.updated_at,
 			coalesce(s.last_activity_at, s.end_time, s.start_time) AS activity_at,
 			%s AS sort_activity_at,
-			s.index_status
+			s.index_status, s.source_uid, s.source_user
 		FROM agent_sessions s
 		LEFT JOIN workspaces w ON w.id = s.workspace_id
 		%s
@@ -111,13 +118,15 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 			sortActivityAt string
 			isSubagentInt  int
 			isOngoingInt   int
+			sourceUID      sql.NullInt64
+			sourceUser     sql.NullString
 		)
 		if err := rows.Scan(
 			&item.ID, &item.ThreadID, &rolloutPath, &cwd,
 			&workspaceID, &wsKind, &wsConf,
 			&aiTitle, &displayTitle, &item.Agent, &isSubagentInt, &parentID,
 			&item.SourceKind, &sourcePath, &modelName, &item.TurnCount, &item.TotalTokens,
-			&isOngoingInt, &item.UpdatedAt, &activityAt, &sortActivityAt, &item.IndexStatus,
+			&isOngoingInt, &item.UpdatedAt, &activityAt, &sortActivityAt, &item.IndexStatus, &sourceUID, &sourceUser,
 		); err != nil {
 			return model.SessionListResult{}, fmt.Errorf("scan session row: %w", err)
 		}
@@ -139,6 +148,8 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 		item.IsOngoing = isOngoingInt != 0
 		item.ActivityAt = nullStrPtr(activityAt)
 		item.LaunchSources = []string{}
+		item.SourceUID = nullInt64Ptr(sourceUID)
+		item.SourceUser = nullStrPtr(sourceUser)
 
 		items = append(items, item)
 		sortKeys = append(sortKeys, sortActivityAt)
@@ -173,6 +184,8 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (model.Session
 		sourcePath   sql.NullString
 		isSubagent   int
 		isOngoing    int
+		sourceUID    sql.NullInt64
+		sourceUser   sql.NullString
 	)
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT
@@ -180,14 +193,14 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (model.Session
 			coalesce(last_activity_at, end_time, start_time) AS activity_at,
 			model, turn_count, total_tokens, display_title, ai_title,
 			agent, is_subagent, parent_session_id, source_kind, source_path,
-			is_ongoing, updated_at
+			is_ongoing, updated_at, source_uid, source_user
 		FROM agent_sessions
 		WHERE id = ?
 	`, sessionID).Scan(
 		&out.ID, &out.ThreadID, &rolloutPath, &cwd, &activityAt,
 		&modelName, &out.TurnCount, &out.TotalTokens, &displayTitle, &aiTitle,
 		&out.Agent, &isSubagent, &parentID, &out.SourceKind, &sourcePath,
-		&isOngoing, &out.UpdatedAt,
+		&isOngoing, &out.UpdatedAt, &sourceUID, &sourceUser,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.SessionDetail{}, ErrNotFound
@@ -206,7 +219,34 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (model.Session
 	out.SourcePath = nullStrPtr(sourcePath)
 	out.IsOngoing = isOngoing != 0
 	out.LaunchSources = []string{}
+	out.SourceUID = nullInt64Ptr(sourceUID)
+	out.SourceUser = nullStrPtr(sourceUser)
 	return out, nil
+}
+
+func (store *Store) ListSessionUsers(ctx context.Context) ([]model.SessionUser, error) {
+	rows, err := store.reader.QueryContext(ctx, `
+		SELECT sessions.source_uid,
+			coalesce((SELECT named.source_user FROM agent_sessions named
+				WHERE named.source_uid=sessions.source_uid AND named.source_user IS NOT NULL AND named.source_user!=''
+				ORDER BY named.updated_at DESC, named.id DESC LIMIT 1), ''),
+			count(*)
+		FROM agent_sessions sessions WHERE sessions.source_uid IS NOT NULL
+		GROUP BY sessions.source_uid ORDER BY sessions.source_uid
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list session users: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	users := []model.SessionUser{}
+	for rows.Next() {
+		var user model.SessionUser
+		if err := rows.Scan(&user.UID, &user.Username, &user.SessionCount); err != nil {
+			return nil, err
+		}
+		users = append(users, user)
+	}
+	return users, rows.Err()
 }
 
 func (s *Store) ensureSessionExists(ctx context.Context, sessionID string) error {
@@ -346,15 +386,15 @@ func (s *Store) ListSessionTurns(ctx context.Context, sessionID string) ([]model
 	out := []model.AgentTurn{}
 	for rows.Next() {
 		var (
-			t          model.AgentTurn
-			turnID     sql.NullString
-			startedAt  sql.NullString
-			compAt     sql.NullString
-			durMS      sql.NullInt64
-			firstMS    sql.NullInt64
-			toolMS     sql.NullInt64
-			errKind    sql.NullString
-			errMsg     sql.NullString
+			t         model.AgentTurn
+			turnID    sql.NullString
+			startedAt sql.NullString
+			compAt    sql.NullString
+			durMS     sql.NullInt64
+			firstMS   sql.NullInt64
+			toolMS    sql.NullInt64
+			errKind   sql.NullString
+			errMsg    sql.NullString
 		)
 		if err := rows.Scan(
 			&t.ID, &t.Agent, &t.TurnIndex, &turnID, &t.Status, &startedAt, &compAt,

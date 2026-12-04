@@ -85,6 +85,8 @@ func (a *CodexAdapter) Kind() string          { return a.sourceKind }
 func (a *CodexAdapter) Agent() string         { return a.agent }
 func (a *CodexAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *CodexAdapter) DiscoveryErrors() []discovery.PathError { return a.tree.Errors() }
+
 func (a *CodexAdapter) WatchPaths(src SourceDescriptor) []string {
 	return []string{src.Path}
 }
@@ -519,21 +521,21 @@ func applyCodexMeta(sess *model.AgentSession, ev model.AgentEvent) {
 func (a *CodexAdapter) Project(sess model.AgentSession, allEvents []model.AgentEvent) (model.AgentSession, model.SessionProjection, error) {
 	nowStr := model.FormatUTC(time.Now())
 	var (
-		turns              []model.AgentTurn
-		messages           []model.Message
-		tools              []*model.ToolCall
-		toolOrder          []string
-		toolsByCall        = make(map[string]*model.ToolCall)
-		pendingOutputs     = make(map[string]codexPendingOut)
-		seenMessages       = make(map[string]bool)
-		validationResults  = make(map[string][]bool)
-		mutatingTurns      = make(map[string]bool)
-		toolIntervals      = make(map[string][][2]time.Time)
-		currentTurn        *model.AgentTurn
-		lastEventTS        *string
-		sessionTotals      map[string]any
-		sequence           int
-		maxEventIndex      = -1
+		turns             []model.AgentTurn
+		messages          []model.Message
+		tools             []*model.ToolCall
+		toolOrder         []string
+		toolsByCall       = make(map[string]*model.ToolCall)
+		pendingOutputs    = make(map[string]codexPendingOut)
+		seenMessages      = make(map[string]bool)
+		validationResults = make(map[string][]bool)
+		mutatingTurns     = make(map[string]bool)
+		toolIntervals     = make(map[string][][2]time.Time)
+		currentTurn       *model.AgentTurn
+		lastEventTS       *string
+		sessionTotals     map[string]any
+		sequence          int
+		maxEventIndex     = -1
 	)
 
 	for _, ev := range allEvents {

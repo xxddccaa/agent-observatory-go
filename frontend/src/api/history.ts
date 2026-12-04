@@ -3,6 +3,8 @@
 import { get } from "./client";
 
 export interface HistorySession {
+  source_uid?: number | null;
+  source_user?: string | null;
   id: string;
   agent?: string | null;
   is_subagent?: boolean;
@@ -42,6 +44,8 @@ export type WorkspaceKind =
   | "unknown";
 
 export interface HistoryDetail {
+  source_uid?: number | null;
+  source_user?: string | null;
   id: string;
   agent?: string | null;
   source_kind?: string | null;
@@ -126,6 +130,22 @@ export interface HistoryList {
   next_cursor: string | null;
 }
 
+export interface SessionUser {
+  uid: number;
+  username: string;
+  session_count: number;
+}
+
+export function listSessionUsers(): Promise<{ users: SessionUser[] }> {
+  return get<{ users: SessionUser[] }>("/api/sessions/users");
+}
+
+export function sessionUserLabel(session: Pick<HistorySession, "source_uid" | "source_user">): string {
+  if (session.source_user) return session.source_user;
+  if (session.source_uid != null) return `UID ${session.source_uid}`;
+  return "未识别";
+}
+
 /**
  * Resolve the timestamp shown in history.
  *
@@ -144,6 +164,7 @@ export function sessionActivityAt(
 }
 
 export function listHistory(options: {
+  sourceUid?: number;
   limit?: number;
   cursor?: string | null;
   q?: string;
@@ -156,6 +177,7 @@ export function listHistory(options: {
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.q) params.set("q", options.q);
   if (options.agent) params.set("agent", options.agent);
+  if (options.sourceUid !== undefined) params.set("source_uid", String(options.sourceUid));
   if (options.includeSubagents) params.set("include_subagents", "true");
   if (options.isOngoing !== undefined) {
     params.set("is_ongoing", String(options.isOngoing));

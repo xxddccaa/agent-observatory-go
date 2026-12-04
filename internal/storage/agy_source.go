@@ -21,16 +21,13 @@ func ReadAgyConversationSummaries(ctx context.Context, dbPath string, hasWAL boo
 	}
 	params := url.Values{}
 	params.Set("mode", "ro")
+	params.Set("readonly_shm", "1")
 	params.Add("_pragma", "query_only(ON)")
 	params.Add("_pragma", "busy_timeout(1000)")
 	if !hasWAL {
 		params.Set("immutable", "1")
 	}
-	dsn := (&url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: params.Encode(),
-	}).String()
+	dsn := sqliteURI(absPath, params)
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

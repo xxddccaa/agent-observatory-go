@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/agent-observatory/agent-observatory-go/internal/model"
@@ -28,8 +30,27 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	includeSub := includeSubPtr != nil && *includeSubPtr
 
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "bad_request", "invalid query encoding", false)
+		return
+	}
+	var sourceUID *int64
+	if values, exists := q["source_uid"]; exists {
+		if len(values) != 1 {
+			writeError(w, r, http.StatusBadRequest, "bad_request", "invalid source_uid", false)
+			return
+		}
+		parsed, err := strconv.ParseUint(values[0], 10, 32)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "bad_request", "source_uid must be a nonnegative UID", false)
+			return
+		}
+		uid := int64(parsed)
+		sourceUID = &uid
+	}
 	res, err := s.store.ListSessions(r.Context(), model.SessionListFilter{
+		SourceUID:        sourceUID,
 		Limit:            limit,
 		Cursor:           strings.TrimSpace(q.Get("cursor")),
 		Query:            q.Get("q"),
@@ -47,6 +68,15 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		res.Sessions[i].DisplayTitle = redact.Ptr(res.Sessions[i].DisplayTitle)
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSessionUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListSessionUsers(r.Context())
+	if err != nil {
+		writeStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {

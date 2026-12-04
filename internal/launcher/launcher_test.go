@@ -108,6 +108,8 @@ func TestPortFallbackSkipsThirdPartyApp(t *testing.T) {
 }
 
 func TestPortFallbackReusesSameAppWithoutSwitching(t *testing.T) {
+	uid := int64(1001)
+	cfg := config.Config{DataDir: t.TempDir(), CollectionMode: "personal", RunUID: &uid, RunUser: "alice"}
 	occupierLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock same-app: %v", err)
@@ -119,22 +121,88 @@ func TestPortFallbackReusesSameAppWithoutSwitching(t *testing.T) {
 		w.Header().Set("X-Agent-Observatory-Service", config.AppName)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(model.MetaResponse{
-			App:         config.AppName,
-			Version:     config.Version,
-			DataDirHash: "0123456789abcdef",
+			App:            config.AppName,
+			Version:        config.Version,
+			DataDirHash:    config.DataDirHash(cfg.DataDir),
+			CollectionMode: cfg.CollectionMode,
+			RunUID:         cfg.RunUID,
+			RunUser:        cfg.RunUser,
 		})
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(occupierLn) }()
 	defer func() { _ = srv.Close() }()
 
-	_, err = ListenWithAppAwareFallback(context.Background(), occupierLn.Addr().String())
+	_, err = ListenWithAppAwareFallback(context.Background(), occupierLn.Addr().String(), cfg)
 	var sameErr *SameAppRunningError
 	if !errors.As(err, &sameErr) {
 		t.Fatalf("expected SameAppRunningError, got %v", err)
 	}
 	if sameErr.URL != "http://"+occupierLn.Addr().String() {
 		t.Fatalf("reused URL = %q, want http://%s", sameErr.URL, occupierLn.Addr().String())
+	}
+	cfg.NoPortFallback = true
+	if _, err := ListenWithAppAwareFallback(context.Background(), occupierLn.Addr().String(), cfg); err == nil || errors.As(err, &sameErr) || !strings.Contains(err.Error(), "occupied") {
+		t.Fatalf("exact port should report a bind conflict without adopting an HTTP service: %v", err)
+	}
+}
+
+func TestExactPortRejectsOccupiedPort(t *testing.T) {
+	occupier, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupier.Close() }()
+	listener, err := ListenWithAppAwareFallback(context.Background(), occupier.Addr().String(), config.Config{NoPortFallback: true})
+	if listener != nil {
+		_ = listener.Close()
+		t.Fatal("fixed port unexpectedly fell back")
+	}
+	if err == nil || !strings.Contains(err.Error(), "occupied") {
+		t.Fatalf("fixed-port error = %v", err)
+	}
+}
+
+func TestInstanceIdentityAndFixedPortMustMatch(t *testing.T) {
+	uid, differentUID := int64(0), int64(1001)
+	cfg := config.Config{DataDir: t.TempDir(), CollectionMode: "all-users", RunUID: &uid, RunUser: "root", ListenAddr: "127.0.0.1:9000", NoPortFallback: true}
+	status := StatusInfo{DataDir: cfg.DataDir, CollectionMode: cfg.CollectionMode, RunUID: cfg.RunUID, RunUser: cfg.RunUser, ListenAddr: cfg.ListenAddr, Port: 9000}
+	if err := ValidateInstance(cfg, status); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*StatusInfo){
+		func(info *StatusInfo) { info.RunUID = &differentUID },
+		func(info *StatusInfo) { info.CollectionMode = "personal" },
+		func(info *StatusInfo) { info.RunUID = nil },
+		func(info *StatusInfo) { info.DataDir = t.TempDir() },
+		func(info *StatusInfo) { info.ListenAddr = "127.0.0.1:9001"; info.Port = 9001 },
+	} {
+		other := status
+		mutate(&other)
+		if ValidateInstance(cfg, other) == nil {
+			t.Fatalf("reused mismatched instance: %+v", other)
+		}
+	}
+}
+
+func TestInstanceJSONRequiresExplicitUIDFieldEvenWithoutUnixUID(t *testing.T) {
+	cfg := config.Config{DataDir: t.TempDir(), CollectionMode: "personal", RunUser: "windows-user", ListenAddr: "127.0.0.1:9000"}
+	fields := map[string]any{"data_dir": cfg.DataDir, "collection_mode": cfg.CollectionMode, "run_user": cfg.RunUser, "listen_addr": cfg.ListenAddr}
+	for _, includeUID := range []bool{false, true} {
+		if includeUID {
+			fields["run_uid"] = nil
+		}
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status StatusInfo
+		if err := json.Unmarshal(data, &status); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateInstance(cfg, status); (err == nil) != includeUID {
+			t.Fatalf("includeUID=%v reused=%v err=%v", includeUID, err == nil, err)
+		}
 	}
 }
 

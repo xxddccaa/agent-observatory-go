@@ -34,6 +34,8 @@ func (a *ClaudeAdapter) Kind() string          { return "claude_jsonl" }
 func (a *ClaudeAdapter) Agent() string         { return "claude" }
 func (a *ClaudeAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *ClaudeAdapter) DiscoveryErrors() []discovery.PathError { return a.tree.Errors() }
+
 func (a *ClaudeAdapter) WatchPaths(src SourceDescriptor) []string {
 	return []string{src.Path}
 }
@@ -262,14 +264,14 @@ func (a *ClaudeAdapter) Parse(plan SourcePlan, existing *model.AgentSession) (*P
 func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.AgentEvent) (model.AgentSession, model.SessionProjection, error) {
 	nowStr := model.FormatUTC(time.Now())
 	var (
-		turns        []model.AgentTurn
-		messages     []model.Message
-		toolsByCall  = make(map[string]*model.ToolCall)
-		toolOrder    []string
-		currentTurn  *model.AgentTurn
-		sequence     int
-		maxIdx       = -1
-		latestTS     *string
+		turns       []model.AgentTurn
+		messages    []model.Message
+		toolsByCall = make(map[string]*model.ToolCall)
+		toolOrder   []string
+		currentTurn *model.AgentTurn
+		sequence    int
+		maxIdx      = -1
+		latestTS    *string
 	)
 
 	for _, ev := range allEvents {

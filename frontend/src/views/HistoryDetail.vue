@@ -7,6 +7,7 @@
       <div class="hd-title">
         <h1 class="mono">{{ meta?.thread_id?.slice(0, 20) || sessionId.slice(0, 12) }}</h1>
         <AgentBadge v-if="meta?.agent" :agent="meta.agent" />
+        <span v-if="meta" class="badge user-badge" :title="meta.source_uid != null ? `UID ${meta.source_uid}` : undefined">{{ sessionUserLabel(meta) }}</span>
         <span class="badge" data-tone="muted">read-only</span>
       </div>
       <div class="hd-meta">
@@ -240,6 +241,7 @@ import {
 } from "@lucide/vue";
 import {
   getHistory,
+  sessionUserLabel,
   getMessages,
   getEvents,
   getTools,

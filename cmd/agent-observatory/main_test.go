@@ -75,6 +75,83 @@ func TestVersionCommand(t *testing.T) {
 	}
 }
 
+func TestPortCLIRejectsInvalidValuesAndListenConflict(t *testing.T) {
+	for _, args := range [][]string{
+		{"--port", "-1"}, {"--port", "65536"}, {"--port", "no"},
+		{"--port", "9000", "--listen", "127.0.0.1:8125"},
+		{"--listen", "127.0.0.1:8125", "--port", "0"},
+		{"status", "--port", "9000"}, {"stop", "--port", "9000"}, {"index", "--port", "9000"},
+		{"version", "--port", "9000"}, {"status", "extra", "--port", "9000"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("args=%v code=%d stderr=%s", args, code, stderr.String())
+		}
+	}
+}
+
+func TestDaemonArgsCarryModeResolvedAddressAndExactPortPolicy(t *testing.T) {
+	cfg := config.Config{DataDir: "/root/.agent-observatory-go/all-users", ListenAddr: "127.0.0.1:9123", CollectionMode: "all-users", NoPortFallback: true}
+	args := strings.Join(daemonArgs(cfg), " ")
+	for _, required := range []string{"--all-users", "--listen 127.0.0.1:9123", "--no-port-fallback"} {
+		if !strings.Contains(args, required) {
+			t.Fatalf("missing %q from %s", required, args)
+		}
+	}
+	if strings.Contains(args, "--port ") {
+		t.Fatalf("child --port conflicts with resolved --listen: %s", args)
+	}
+	if strings.Contains(args, "--data-dir") {
+		t.Fatalf("child treats the default directory as explicit: %s", args)
+	}
+	cfg.DataDirExplicit = true
+	if args := strings.Join(daemonArgs(cfg), " "); !strings.Contains(args, "--data-dir "+cfg.DataDir) {
+		t.Fatalf("child lost explicit directory, even though it spells the default: %s", args)
+	}
+}
+
+func TestDaemonClearsChildEnvAndReportsEarlyConfigFailure(t *testing.T) {
+	t.Setenv("AGENT_OBS_LISTEN", "invalid-listen-address")
+	t.Setenv(launcher.EnvDaemonChild, "1")
+	readyPath := filepath.Join(t.TempDir(), "ready.json")
+	t.Setenv(launcher.EnvReadyFile, readyPath)
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+	t.Setenv(launcher.EnvHandshakeFD, strconv.FormatUint(uint64(writer.Fd()), 10))
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--daemon-child", "--port", "12345"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+	for _, name := range []string{launcher.EnvDaemonChild, launcher.EnvHandshakeFD, launcher.EnvReadyFile} {
+		if _, exists := os.LookupEnv(name); exists {
+			t.Fatalf("%s was not cleared before CLI configuration", name)
+		}
+	}
+	var payload launcher.HandshakePayload
+	if runtime.GOOS == "windows" {
+		data, err := os.ReadFile(readyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := reader.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewDecoder(reader).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if payload.OK || payload.Error == "" {
+		t.Fatalf("early failure was not reported: %+v", payload)
+	}
+}
+
 func TestForegroundSubprocessServesHealthAndShutsDown(t *testing.T) {
 	binPath := buildTestBinary(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
@@ -254,7 +331,6 @@ func TestDaemonPortFallbackAndSameAppReuseSubprocess(t *testing.T) {
 		t.Fatalf("expected fallback listen addr != %s", thirdPartyLn.Addr().String())
 	}
 
-	// Case 2: our app already occupies port (even with a different data-dir) -> do not switch port, reuse and exit 0.
 	sameAppLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock same-app: %v", err)
@@ -276,16 +352,25 @@ func TestDaemonPortFallbackAndSameAppReuseSubprocess(t *testing.T) {
 	}()
 
 	dataDir2 := filepath.Join(t.TempDir(), "reuse")
+	t.Cleanup(func() { _ = exec.Command(binPath, "stop", "--data-dir", dataDir2).Run() })
 	out2, err := exec.Command(binPath, "--data-dir", dataDir2, "--listen", sameAppLn.Addr().String(), "--no-open").CombinedOutput()
 	if err != nil {
 		t.Fatalf("same-app reuse launch failed: %v\n%s", err, out2)
 	}
-	expectedURL := "http://" + sameAppLn.Addr().String()
-	if !strings.Contains(string(out2), expectedURL) {
-		t.Fatalf("expected reused URL %q in output %q", expectedURL, string(out2))
+	status2Raw, err := exec.Command(binPath, "status", "--json", "--data-dir", dataDir2).CombinedOutput()
+	if err != nil {
+		t.Fatalf("legacy fingerprint should start an isolated daemon: %v\n%s", err, status2Raw)
 	}
-	if err := exec.Command(binPath, "status", "--data-dir", dataDir2).Run(); err == nil {
-		t.Fatal("expected second data-dir not to spawn a duplicate daemon")
+	var status2 launcher.StatusInfo
+	if err := json.Unmarshal(status2Raw, &status2); err != nil {
+		t.Fatal(err)
+	}
+	resolvedDataDir, err := filepath.EvalSymlinks(dataDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status2.ListenAddr == sameAppLn.Addr().String() || status2.DataDir != resolvedDataDir || status2.CollectionMode != "personal" {
+		t.Fatalf("legacy instance without matching identity was reused: %+v", status2)
 	}
 }
 

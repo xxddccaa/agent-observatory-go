@@ -56,10 +56,11 @@ var (
 // GeminiAdapter indexes Gemini CLI JSONL and legacy JSON conversations under ~/.gemini/tmp.
 // root is the Gemini home directory (e.g. ~/.gemini, or its parent if tmpDir is passed as ~/.gemini/tmp).
 type GeminiAdapter struct {
-	home          string
-	parserVersion string
-	mu            sync.Mutex
-	projIndex     *geminiProjectIndex
+	home            string
+	parserVersion   string
+	mu              sync.Mutex
+	projIndex       *geminiProjectIndex
+	discoveryErrors []discovery.PathError
 }
 
 // NewGeminiAdapter creates a Gemini CLI adapter. Accepts either ~/.gemini or ~/.gemini/tmp.
@@ -78,6 +79,10 @@ func NewGeminiAdapter(root string) *GeminiAdapter {
 func (a *GeminiAdapter) Kind() string          { return "gemini_jsonl" }
 func (a *GeminiAdapter) Agent() string         { return "gemini" }
 func (a *GeminiAdapter) ParserVersion() string { return a.parserVersion }
+
+func (a *GeminiAdapter) DiscoveryErrors() []discovery.PathError {
+	return append([]discovery.PathError(nil), a.discoveryErrors...)
+}
 
 func (a *GeminiAdapter) tmpRoot() string {
 	return filepath.Join(a.home, "tmp")
@@ -107,9 +112,13 @@ func (a *GeminiAdapter) WatchPaths(src SourceDescriptor) []string {
 }
 
 func (a *GeminiAdapter) Discover(_ bool) ([]SourceDescriptor, error) {
+	a.discoveryErrors = nil
 	tmp := a.tmpRoot()
 	slugEntries, err := os.ReadDir(tmp)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
 		return nil, nil
 	}
 
@@ -124,6 +133,9 @@ func (a *GeminiAdapter) Discover(_ bool) ([]SourceDescriptor, error) {
 		chatsDir := filepath.Join(tmp, entry.Name(), "chats")
 		chatEntries, err := os.ReadDir(chatsDir)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				a.discoveryErrors = append(a.discoveryErrors, discovery.PathError{Path: chatsDir, Err: err})
+			}
 			continue
 		}
 
@@ -139,6 +151,9 @@ func (a *GeminiAdapter) Discover(_ bool) ([]SourceDescriptor, error) {
 			full := filepath.Join(chatsDir, name)
 			if ce.Type()&os.ModeSymlink == 0 && ce.IsDir() {
 				subEntries, subErr := os.ReadDir(full)
+				if subErr != nil && !os.IsNotExist(subErr) {
+					a.discoveryErrors = append(a.discoveryErrors, discovery.PathError{Path: full, Err: subErr})
+				}
 				if subErr == nil {
 					for _, se := range subEntries {
 						if !strings.HasPrefix(se.Name(), ".") && strings.HasSuffix(se.Name(), ".jsonl") && se.Type()&os.ModeSymlink == 0 && !se.IsDir() {
@@ -531,20 +546,20 @@ func (a *GeminiAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 	endTime := parseTimestamp(state.meta["lastUpdated"])
 
 	var (
-		turns         []model.AgentTurn
-		messages      []model.Message
-		toolsByCall   = make(map[string]*model.ToolCall)
-		orderedTools  []string
-		currentTurn   *model.AgentTurn
-		sequence      int
-		firstUser     string
-		lastModel     string
-		inputTotal    int64
-		cachedTotal   int64
-		outputTotal   int64
-		reasonTotal   int64
-		tokensTotal   int64
-		pendingError  bool
+		turns        []model.AgentTurn
+		messages     []model.Message
+		toolsByCall  = make(map[string]*model.ToolCall)
+		orderedTools []string
+		currentTurn  *model.AgentTurn
+		sequence     int
+		firstUser    string
+		lastModel    string
+		inputTotal   int64
+		cachedTotal  int64
+		outputTotal  int64
+		reasonTotal  int64
+		tokensTotal  int64
+		pendingError bool
 	)
 
 	ongoing := isRecentFileMtime(sess.FileMtimeNs, OngoingSeconds*time.Second)

@@ -22,6 +22,8 @@ type Workspace struct {
 
 // AgentSession represents a single indexed coding-agent session.
 type AgentSession struct {
+	SourceUID                *int64  `json:"source_uid"`
+	SourceUser               *string `json:"source_user"`
 	ID                       string  `json:"id"`
 	Agent                    string  `json:"agent"`
 	SourceKind               string  `json:"source_kind"`
@@ -183,6 +185,8 @@ type ToolCall struct {
 
 // LocalDataSource represents a non-rollout local SQLite/log source and its cursor.
 type LocalDataSource struct {
+	SourceUID         *int64  `json:"source_uid"`
+	SourceUser        *string `json:"source_user"`
 	ID                string  `json:"id"`
 	Agent             string  `json:"agent"`
 	SourceKind        string  `json:"source_kind"`
@@ -254,8 +258,13 @@ type ActivitySpan struct {
 type ThreadEdge struct {
 	ID             string          `json:"id"`
 	SourceID       string          `json:"-"`
-	ParentThreadID string          `json:"source"`
-	ChildThreadID  string          `json:"target"`
+	ParentThreadID string          `json:"parent_thread_id"`
+	ChildThreadID  string          `json:"child_thread_id"`
+	SourceNodeID   string          `json:"source"`
+	TargetNodeID   string          `json:"target"`
+	SourceUID      *int64          `json:"source_uid"`
+	SourceUser     *string         `json:"source_user"`
+	Agent          string          `json:"agent"`
 	Status         string          `json:"status"`
 	EventTime      *string         `json:"event_time"`
 	MetadataJSON   json.RawMessage `json:"metadata,omitempty"`
@@ -264,6 +273,8 @@ type ThreadEdge struct {
 
 // SessionListItem matches the frontend HistorySession contract.
 type SessionListItem struct {
+	SourceUID           *int64   `json:"source_uid"`
+	SourceUser          *string  `json:"source_user"`
 	ID                  string   `json:"id"`
 	ThreadID            string   `json:"thread_id"`
 	RolloutPath         *string  `json:"rollout_path"`
@@ -290,6 +301,7 @@ type SessionListItem struct {
 
 // SessionListFilter controls cursor-paginated session queries.
 type SessionListFilter struct {
+	SourceUID        *int64
 	Limit            int
 	Cursor           string
 	Query            string
@@ -307,6 +319,8 @@ type SessionListResult struct {
 
 // SessionDetail matches the frontend HistoryDetail contract.
 type SessionDetail struct {
+	SourceUID       *int64   `json:"source_uid"`
+	SourceUser      *string  `json:"source_user"`
 	ID              string   `json:"id"`
 	ThreadID        string   `json:"thread_id"`
 	RolloutPath     *string  `json:"rollout_path"`
@@ -576,6 +590,9 @@ type InsightsTools struct {
 
 // AgentNode represents one thread in the subagent delegation graph.
 type AgentNode struct {
+	ID          string  `json:"id"`
+	SourceUID   *int64  `json:"source_uid"`
+	SourceUser  *string `json:"source_user"`
 	ThreadID    string  `json:"thread_id"`
 	SessionID   *string `json:"session_id"`
 	Title       *string `json:"title"`
@@ -659,13 +676,28 @@ type CycleStats struct {
 
 // IndexerStatus summarizes live in-process indexer state for health/system endpoints.
 type IndexerStatus struct {
-	Status         string     `json:"status"`
-	Running        bool       `json:"running"`
-	StartedAt      string     `json:"started_at"`
-	LastSeenAt     string     `json:"last_seen_at,omitempty"`
-	LastSuccessAt  string     `json:"last_success_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
-	ActiveSessions int        `json:"active_sessions"`
-	DetectedAgents []string   `json:"detected_agents"`
-	LastCycle      CycleStats `json:"last_cycle"`
+	RootErrors     []RootError `json:"root_errors"`
+	Status         string      `json:"status"`
+	Running        bool        `json:"running"`
+	StartedAt      string      `json:"started_at"`
+	LastSeenAt     string      `json:"last_seen_at,omitempty"`
+	LastSuccessAt  string      `json:"last_success_at,omitempty"`
+	LastError      string      `json:"last_error,omitempty"`
+	ActiveSessions int         `json:"active_sessions"`
+	DetectedAgents []string    `json:"detected_agents"`
+	LastCycle      CycleStats  `json:"last_cycle"`
+}
+
+type RootError struct {
+	UID      *int64 `json:"uid"`
+	Username string `json:"username"`
+	Path     string `json:"path"`
+	Stage    string `json:"stage"`
+	Message  string `json:"message"`
+}
+
+type SessionUser struct {
+	UID          int64  `json:"uid"`
+	Username     string `json:"username"`
+	SessionCount int64  `json:"session_count"`
 }

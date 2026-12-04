@@ -59,6 +59,7 @@ func NewServer(cfg config.Config, store *storage.Store, idx *indexer.Indexer, we
 	mux.HandleFunc("GET /api/system/logs", s.handleSystemLogs)
 
 	mux.HandleFunc("GET /api/sessions", s.handleListSessions)
+	mux.HandleFunc("GET /api/sessions/users", s.handleSessionUsers)
 	mux.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
 	mux.HandleFunc("GET /api/sessions/{id}/messages", s.handleSessionMessages)
 	mux.HandleFunc("GET /api/sessions/{id}/events", s.handleSessionEvents)
@@ -95,9 +96,12 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, model.MetaResponse{
-		App:         config.AppName,
-		Version:     config.Version,
-		DataDirHash: config.DataDirHash(s.cfg.DataDir),
+		App:            config.AppName,
+		Version:        config.Version,
+		DataDirHash:    config.DataDirHash(s.cfg.DataDir),
+		CollectionMode: s.cfg.CollectionMode,
+		RunUID:         s.cfg.RunUID,
+		RunUser:        s.cfg.RunUser,
 	})
 }
 

@@ -15,6 +15,9 @@ const (
 
 // SourceDescriptor uniquely identifies a discovered local session source file.
 type SourceDescriptor struct {
+	SourceUID   *int64
+	SourceUser  *string
+	SourceHome  string
 	Kind        string
 	Identity    string
 	Path        string

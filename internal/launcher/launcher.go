@@ -48,14 +48,43 @@ func (e *SameAppRunningError) Error() string {
 }
 
 type StatusInfo struct {
-	Status     string `json:"status"`
-	PID        int    `json:"pid"`
-	ListenAddr string `json:"listen_addr"`
-	URL        string `json:"url"`
-	DataDir    string `json:"data_dir"`
-	LogPath    string `json:"log_path"`
-	StartedAt  string `json:"started_at"`
-	Version    string `json:"version"`
+	Port                  int    `json:"port"`
+	CollectionMode        string `json:"collection_mode"`
+	RunUID                *int64 `json:"run_uid"`
+	RunUser               string `json:"run_user"`
+	Status                string `json:"status"`
+	PID                   int    `json:"pid"`
+	ListenAddr            string `json:"listen_addr"`
+	URL                   string `json:"url"`
+	DataDir               string `json:"data_dir"`
+	LogPath               string `json:"log_path"`
+	StartedAt             string `json:"started_at"`
+	Version               string `json:"version"`
+	missingIdentityFields bool
+}
+
+func (status *StatusInfo) UnmarshalJSON(data []byte) error {
+	type statusJSON StatusInfo
+	var decoded statusJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*status = StatusInfo(decoded)
+	status.missingIdentityFields = !hasIdentityFields(data)
+	return nil
+}
+
+func hasIdentityFields(data []byte) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return false
+	}
+	for _, field := range []string{"collection_mode", "run_uid", "run_user"} {
+		if _, present := fields[field]; !present {
+			return false
+		}
+	}
+	return true
 }
 
 type HandshakePayload struct {
@@ -69,7 +98,11 @@ type HandshakePayload struct {
 
 // ListenWithAppAwareFallback binds listenAddr, probing occupied fixed ports
 // to reuse an existing agent-observatory instance or stepping port+1 up to 20 times.
-func ListenWithAppAwareFallback(ctx context.Context, listenAddr string) (net.Listener, error) {
+func ListenWithAppAwareFallback(ctx context.Context, listenAddr string, options ...config.Config) (net.Listener, error) {
+	var cfg config.Config
+	if len(options) > 0 {
+		cfg = options[0]
+	}
 	host, portStr, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
@@ -104,7 +137,10 @@ func ListenWithAppAwareFallback(ctx context.Context, listenAddr string) (net.Lis
 		}
 		lastErr = listenErr
 
-		if probeURL, sameApp := ProbeApp(ctx, host, candidatePort); sameApp {
+		if cfg.NoPortFallback {
+			return nil, fmt.Errorf("requested port %d is occupied; port fallback is disabled: %w", port, listenErr)
+		}
+		if probeURL, sameApp := ProbeApp(ctx, host, candidatePort, cfg); sameApp {
 			return nil, &SameAppRunningError{URL: probeURL}
 		}
 	}
@@ -112,7 +148,7 @@ func ListenWithAppAwareFallback(ctx context.Context, listenAddr string) (net.Lis
 	return nil, fmt.Errorf("no free port found starting at %s after %d attempts: %w", listenAddr, MaxPortFallbackAttempts, lastErr)
 }
 
-func ProbeApp(ctx context.Context, bindHost string, port int) (string, bool) {
+func ProbeApp(ctx context.Context, bindHost string, port int, cfg config.Config) (string, bool) {
 	probeHost := probeTargetHost(bindHost)
 	baseURL := "http://" + net.JoinHostPort(probeHost, strconv.Itoa(port))
 
@@ -147,18 +183,57 @@ func ProbeApp(ctx context.Context, bindHost string, port int) (string, bool) {
 		return "", false
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, ProbeMaxBodyBytes))
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ProbeMaxBodyBytes+1))
+	if err != nil || len(body) > ProbeMaxBodyBytes {
 		return "", false
 	}
 	var meta model.MetaResponse
-	if err := json.Unmarshal(body, &meta); err != nil {
+	if err := json.Unmarshal(body, &meta); err != nil || !hasIdentityFields(body) {
 		return "", false
 	}
-	if meta.App != config.AppName {
+	if meta.App != config.AppName || meta.DataDirHash != config.DataDirHash(cfg.DataDir) || !matchesIdentity(cfg, meta.CollectionMode, meta.RunUID, meta.RunUser) {
 		return "", false
 	}
 	return baseURL, true
+}
+
+func matchesIdentity(cfg config.Config, mode string, uid *int64, username string) bool {
+	if mode == "" || username == "" || cfg.CollectionMode == "" || cfg.RunUser == "" {
+		return false
+	}
+	if mode != cfg.CollectionMode || !config.SameUID(cfg.RunUID, uid) {
+		return false
+	}
+	return cfg.RunUID != nil || cfg.RunUser == username
+}
+
+func ValidateInstance(cfg config.Config, status StatusInfo) error {
+	if status.missingIdentityFields || config.DataDirHash(status.DataDir) != config.DataDirHash(cfg.DataDir) || !matchesIdentity(cfg, status.CollectionMode, status.RunUID, status.RunUser) {
+		return fmt.Errorf("running instance identity does not match data directory, collection mode, or effective UID; stop it first")
+	}
+	if cfg.NoPortFallback {
+		_, requested, err := net.SplitHostPort(cfg.ListenAddr)
+		if err != nil {
+			return err
+		}
+		_, actual, err := net.SplitHostPort(status.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("running instance has an invalid listen address; stop it first")
+		}
+		if requested != "0" && requested != actual {
+			return fmt.Errorf("requested port %s differs from running port %s; stop the existing instance first", requested, actual)
+		}
+	}
+	return nil
+}
+
+func ListenPort(address string) int {
+	_, raw, err := net.SplitHostPort(address)
+	if err != nil {
+		return 0
+	}
+	port, _ := strconv.Atoi(raw)
+	return port
 }
 
 func probeTargetHost(bindHost string) string {

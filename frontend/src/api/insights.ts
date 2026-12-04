@@ -130,6 +130,10 @@ export interface InsightsSkills {
 }
 
 export interface AgentNode {
+  id?: string;
+  source_uid?: number | null;
+  source_user?: string | null;
+  agent?: string | null;
   thread_id: string;
   session_id: string | null;
   title: string | null;
@@ -141,6 +145,11 @@ export interface AgentNode {
 }
 
 export interface AgentEdge {
+  source_uid?: number | null;
+  source_user?: string | null;
+  agent?: string;
+  parent_thread_id?: string;
+  child_thread_id?: string;
   source: string;
   target: string;
   status: string;

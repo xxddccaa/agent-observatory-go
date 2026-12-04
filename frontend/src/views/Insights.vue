@@ -592,7 +592,7 @@ const agentsOption = computed<EChartsCoreOption>(() => ({
     type: "graph", layout: "force", roam: true, draggable: false, symbolSize: 13,
     label: { show: true, position: "right", formatter: "{b}", width: 100, overflow: "truncate" },
     force: { repulsion: 120, edgeLength: 70 },
-    data: (agents.value?.nodes || []).map((node) => ({ id: node.thread_id, name: node.title || node.thread_id, value: node.outcome || "unknown", itemStyle: { color: statusColor(node.outcome || "unknown") } })),
+    data: (agents.value?.nodes || []).map((node) => ({ id: node.id || node.thread_id, name: node.title || node.thread_id, value: node.outcome || "unknown", itemStyle: { color: statusColor(node.outcome || "unknown") } })),
     links: (agents.value?.edges || []).map((edge) => ({ source: edge.source, target: edge.target, value: edge.status })),
     lineStyle: { color: "#6f7871", opacity: 0.7 }, emphasis: { focus: "adjacency" },
   }],
@@ -686,7 +686,7 @@ async function chartDrilldown(chart: string, params: unknown) {
     data?: { id?: string; name?: string };
   };
   if (chart === "agents" && selected.data?.id) {
-    const node = agents.value?.nodes.find((item) => item.thread_id === selected.data?.id);
+    const node = agents.value?.nodes.find((item) => (item.id || item.thread_id) === selected.data?.id);
     if (node?.session_id) {
       await router.push(`/history/${encodeURIComponent(node.session_id)}`);
       return;

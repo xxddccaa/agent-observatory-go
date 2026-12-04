@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +37,22 @@ type Store struct {
 
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	dbPath := filepath.Join(dataDir, "observatory.db")
+	return openPath(ctx, dbPath)
+}
+
+func openPath(ctx context.Context, dbPath string) (*Store, error) {
+	file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create private sqlite file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			return nil, fmt.Errorf("chmod private sqlite file: %w", err)
+		}
+	}
 	writerDSN := sqliteDSN(dbPath, false)
 	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
@@ -84,12 +102,15 @@ func sqliteDSN(dbPath string, readOnly bool) string {
 	if readOnly {
 		params.Add("_pragma", "query_only(ON)")
 	}
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
-		RawQuery: params.Encode(),
+	return sqliteURI(dbPath, params)
+}
+
+func sqliteURI(dbPath string, params url.Values) string {
+	path := filepath.ToSlash(dbPath)
+	if len(path) >= 3 && path[1:3] == ":/" {
+		path = "/" + path
 	}
-	return u.String()
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: params.Encode()}).String()
 }
 
 func verifyWAL(ctx context.Context, db *sql.DB) error {
@@ -294,7 +315,12 @@ func (s *Store) Close() error {
 	if s.writer != nil {
 		// Truncate WAL cleanly on orderly shutdown so the single .db stays compact.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = s.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);")
+		var busy, logFrames, checkpointedFrames int
+		if err := s.writer.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logFrames, &checkpointedFrames); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("checkpoint sqlite WAL: %w", err)
+		} else if busy != 0 && firstErr == nil {
+			firstErr = fmt.Errorf("checkpoint sqlite WAL is busy (%d of %d frames checkpointed)", checkpointedFrames, logFrames)
+		}
 		cancel()
 		if err := s.writer.Close(); err != nil && firstErr == nil {
 			firstErr = err

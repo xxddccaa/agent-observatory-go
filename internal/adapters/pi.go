@@ -57,6 +57,8 @@ func (a *PiAdapter) Kind() string          { return "pi_jsonl" }
 func (a *PiAdapter) Agent() string         { return "pi" }
 func (a *PiAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *PiAdapter) DiscoveryErrors() []discovery.PathError { return a.tree.Errors() }
+
 func (a *PiAdapter) WatchPaths(src SourceDescriptor) []string {
 	return []string{src.Path}
 }
@@ -314,17 +316,17 @@ func (a *PiAdapter) Project(sess model.AgentSession, allEvents []model.AgentEven
 	sess.DisplayTitle = nil
 
 	var (
-		turns                  []model.AgentTurn
-		messages               []model.Message
-		toolList               []*model.ToolCall
-		toolsByCall            = make(map[string]*model.ToolCall)
-		currentTurn            *model.AgentTurn
-		sequence               int
-		lastTimestamp          = sess.StartTime
-		lastAssistantStop      string
-		hasAssistantStop       bool
-		lastRecordWasToolRes   bool
-		explicitEnd            bool
+		turns                []model.AgentTurn
+		messages             []model.Message
+		toolList             []*model.ToolCall
+		toolsByCall          = make(map[string]*model.ToolCall)
+		currentTurn          *model.AgentTurn
+		sequence             int
+		lastTimestamp        = sess.StartTime
+		lastAssistantStop    string
+		hasAssistantStop     bool
+		lastRecordWasToolRes bool
+		explicitEnd          bool
 	)
 
 	addMessage := func(ev model.AgentEvent, role, channel, text string, ts *string, system bool) {

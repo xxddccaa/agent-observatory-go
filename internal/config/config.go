@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -8,7 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+
+	"github.com/agent-observatory/agent-observatory-go/internal/identity"
 )
 
 // Version is overridden at release build time via -ldflags.
@@ -21,13 +25,20 @@ const (
 )
 
 type Config struct {
-	DataDir      string
-	ListenAddr   string
-	AllowedHosts []string
-	ExtraRoots   map[string][]string
-	Environment  string
-	Foreground   bool
-	NoOpen       bool
+	DataDir          string
+	ListenAddr       string
+	AllowedHosts     []string
+	ExtraRoots       map[string][]string
+	Environment      string
+	Foreground       bool
+	NoOpen           bool
+	DataDirExplicit  bool
+	CollectionMode   string
+	RunUID           *int64
+	RunUser          string
+	HomeDir          string
+	NoPortFallback   bool
+	IdentityWarnings []string
 }
 
 func DefaultDataDir() (string, error) {
@@ -41,20 +52,28 @@ func DefaultDataDir() (string, error) {
 		}
 		return filepath.Join(dir, "agent-observatory-go"), nil
 	}
-	home, err := os.UserHomeDir()
+	account, _, err := identity.Current(context.Background())
 	if err != nil {
 		return "", fmt.Errorf("resolve user home dir: %w", err)
 	}
-	return filepath.Join(home, ".agent-observatory-go"), nil
+	return filepath.Join(account.Home, ".agent-observatory-go"), nil
 }
 
 func LoadFromEnv() (Config, error) {
+	account, warnings, err := identity.Current(context.Background())
+	if err != nil {
+		return Config{}, err
+	}
 	dataDir := strings.TrimSpace(os.Getenv("AGENT_OBS_HOME"))
+	explicitDir := dataDir != ""
 	if dataDir == "" {
-		var err error
-		dataDir, err = DefaultDataDir()
-		if err != nil {
-			return Config{}, err
+		if runtime.GOOS == "windows" {
+			dataDir, err = DefaultDataDir()
+			if err != nil {
+				return Config{}, err
+			}
+		} else {
+			dataDir = filepath.Join(account.Home, ".agent-observatory-go")
 		}
 	}
 	absDir, err := filepath.Abs(dataDir)
@@ -85,12 +104,104 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	return Config{
-		DataDir:      dataDir,
-		ListenAddr:   listenAddr,
-		AllowedHosts: SplitCSV(os.Getenv("AGENT_OBS_ALLOWED_HOSTS")),
-		ExtraRoots:   ParseExtraRoots(os.Getenv("AGENT_OBS_EXTRA_ROOTS")),
-		Environment:  env,
+		DataDir:          dataDir,
+		ListenAddr:       listenAddr,
+		AllowedHosts:     SplitCSV(os.Getenv("AGENT_OBS_ALLOWED_HOSTS")),
+		ExtraRoots:       ParseExtraRoots(os.Getenv("AGENT_OBS_EXTRA_ROOTS")),
+		Environment:      env,
+		DataDirExplicit:  explicitDir,
+		CollectionMode:   identity.Personal,
+		RunUID:           account.UID,
+		RunUser:          account.Username,
+		HomeDir:          account.Home,
+		IdentityWarnings: warnings,
 	}, nil
+}
+
+func (cfg *Config) ResolveMode(allUsers, startup bool) error {
+	cfg.CollectionMode = identity.Personal
+	if allUsers {
+		cfg.CollectionMode = identity.AllUsers
+	}
+	if err := cfg.validateMode(runtime.GOOS, startup); err != nil {
+		return err
+	}
+	if allUsers && !cfg.DataDirExplicit {
+		cfg.DataDir = filepath.Join(cfg.HomeDir, ".agent-observatory-go", "all-users")
+	}
+	absolute, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("resolve data directory: %w", err)
+	}
+	cfg.DataDir = absolute
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		cfg.DataDir = resolved
+	}
+	return nil
+}
+
+func (cfg Config) validateMode(platform string, startup bool) error {
+	if cfg.CollectionMode == identity.AllUsers {
+		if platform != "linux" {
+			return fmt.Errorf("--all-users is only supported on Linux")
+		}
+		if cfg.RunUID == nil || *cfg.RunUID != 0 {
+			return fmt.Errorf("--all-users requires effective UID 0 (root)")
+		}
+	}
+	if !startup {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddr, err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 0 || number > 65535 {
+		return fmt.Errorf("invalid listen port in %q", cfg.ListenAddr)
+	}
+	if cfg.CollectionMode == identity.AllUsers {
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return fmt.Errorf("--all-users requires a loopback listen address, got %q", cfg.ListenAddr)
+		}
+	}
+	return nil
+}
+
+func (cfg *Config) SetPort(port int) error {
+	if port < 0 || port > 65535 {
+		return fmt.Errorf("--port must be between 0 and 65535")
+	}
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddr, err)
+	}
+	cfg.ListenAddr = net.JoinHostPort(host, strconv.Itoa(port))
+	cfg.NoPortFallback = true
+	return nil
+}
+
+func (cfg Config) ValidateBoundAddress(address net.Addr) error {
+	if cfg.CollectionMode != identity.AllUsers {
+		return nil
+	}
+	tcpAddress, valid := address.(*net.TCPAddr)
+	if !valid || tcpAddress == nil || !tcpAddress.IP.IsLoopback() {
+		return fmt.Errorf("--all-users requires the actual bound address to be loopback, got %v", address)
+	}
+	return nil
+}
+
+func (cfg Config) Account() identity.Account {
+	return identity.Account{UID: cfg.RunUID, Username: cfg.RunUser, Home: cfg.HomeDir}
+}
+
+func SameUID(first, second *int64) bool {
+	if first == nil || second == nil {
+		return first == nil && second == nil
+	}
+	return *first == *second
 }
 
 func DataDirHash(dataDir string) string {
@@ -104,14 +215,8 @@ func EnsureDirs(dataDir string) error {
 		filepath.Join(dataDir, "run"),
 		filepath.Join(dataDir, "logs"),
 	} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := createPrivateDirectory(dir); err != nil {
 			return fmt.Errorf("create private dir %s: %w", dir, err)
-		}
-		if runtime.GOOS != "windows" {
-			// Enforce 0700 even if the directory pre-existed with looser umask permissions.
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return fmt.Errorf("chmod private dir %s: %w", dir, err)
-			}
 		}
 	}
 	return nil

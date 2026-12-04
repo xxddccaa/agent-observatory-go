@@ -7,6 +7,15 @@
       </div>
       <div class="header-actions">
         <label class="agent-filter">
+          <span class="sr-only">Filter sessions by user</span>
+          <select v-model="sourceUid" aria-label="Filter sessions by user" @change="applyFilters">
+            <option value="">All users</option>
+            <option v-for="user in users" :key="user.uid" :value="String(user.uid)">
+              {{ user.username || `UID ${user.uid}` }} · {{ user.session_count }}
+            </option>
+          </select>
+        </label>
+        <label class="agent-filter">
           <span class="sr-only">Filter sessions by agent</span>
           <select v-model="agent" aria-label="Filter sessions by agent" @change="changeAgent">
             <option v-for="option in AGENT_OPTIONS" :key="option.value || 'all'" :value="option.value">
@@ -34,6 +43,7 @@
         </button>
       </div>
     </header>
+    <p v-if="userListError" class="error" role="status">{{ userListError }}</p>
     <div v-if="error" class="empty error">{{ error }}</div>
     <div v-else-if="loading" class="empty">Loading sessions…</div>
     <template v-else>
@@ -97,6 +107,7 @@
                 <div class="session-heading">
                   <strong class="session-title" :title="sessionTitle(session)">{{ sessionTitle(session) }}</strong>
                   <AgentBadge v-if="session.agent" :agent="session.agent" />
+                  <span class="badge user-badge" :title="session.source_uid != null ? `UID ${session.source_uid}` : undefined">{{ sessionUserLabel(session) }}</span>
                   <span v-if="session.is_subagent" class="badge relation-badge" title="Child session spawned from another session">subagent</span>
                 </div>
                 <span class="muted mono session-id" :title="session.thread_id">id: {{ shortThreadId(session.thread_id) }}</span>
@@ -127,15 +138,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Check, ChevronDown, ChevronRight, Copy, Folder, FolderOpen, RefreshCw, Search } from "@lucide/vue";
 import {
   listHistory,
+  listSessionUsers,
+  sessionUserLabel,
   sessionActivityAt,
   sessionStatus,
   sessionTitle,
   type HistorySession,
+  type SessionUser,
   type WorkspaceKind,
 } from "../api/history";
 import AgentBadge from "../components/AgentBadge.vue";
@@ -145,6 +159,11 @@ const route = useRoute();
 const router = useRouter();
 const sessions = ref<HistorySession[]>([]);
 const nextCursor = ref<string | null>(null);
+const users = ref<SessionUser[]>([]);
+const userListError = ref("");
+const routeSourceUid = typeof route.query.source_uid === "string" ? route.query.source_uid : "";
+const sourceUid = ref(/^\d+$/.test(routeSourceUid) && Number(routeSourceUid) <= 4294967295 ? String(Number(routeSourceUid)) : "");
+let loadRequestId = 0;
 const query = ref(typeof route.query.q === "string" ? route.query.q : "");
 const routeAgent = typeof route.query.agent === "string" ? route.query.agent : "";
 const showSubagents = ref(route.query.subagents === "true");
@@ -324,6 +343,8 @@ async function copyWorkspace(path: string): Promise<void> {
 }
 
 async function load(reset = true) {
+  const requestId = ++loadRequestId;
+  if (reset) nextCursor.value = null;
   loading.value = true;
   error.value = "";
   try {
@@ -332,26 +353,42 @@ async function load(reset = true) {
       cursor: reset ? null : nextCursor.value,
       q: query.value,
       agent: agent.value || undefined,
+      sourceUid: sourceUid.value === "" ? undefined : Number(sourceUid.value),
       includeSubagents: showSubagents.value,
     });
+    if (requestId !== loadRequestId) return;
     sessions.value = reset
       ? response.sessions
       : [...sessions.value, ...response.sessions];
     nextCursor.value = response.next_cursor;
   } catch (cause) {
+    if (requestId !== loadRequestId) return;
     error.value = cause instanceof Error ? cause.message : "Unable to load history";
   } finally {
-    loading.value = false;
+    if (requestId === loadRequestId) loading.value = false;
   }
 }
 
 async function applyFilters() {
+  loadRequestId++;
+  nextCursor.value = null;
   const nextQuery: Record<string, string> = {};
   if (query.value) nextQuery.q = query.value;
   if (agent.value) nextQuery.agent = agent.value;
+  if (sourceUid.value !== "") nextQuery.source_uid = sourceUid.value;
   if (showSubagents.value) nextQuery.subagents = "true";
   await router.replace({ query: nextQuery });
+  void loadUsers();
   await load(true);
+}
+
+async function loadUsers() {
+  try {
+    users.value = (await listSessionUsers()).users;
+    userListError.value = "";
+  } catch (cause) {
+    userListError.value = cause instanceof Error ? cause.message : "Unable to load session users";
+  }
 }
 
 function changeAgent(event: Event) {
@@ -382,7 +419,8 @@ function absoluteTime(iso: string | null): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
-onMounted(() => load(true));
+onMounted(() => { void loadUsers(); void load(true); });
+onBeforeUnmount(() => { loadRequestId++; });
 </script>
 
 <style scoped>

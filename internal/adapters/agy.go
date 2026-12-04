@@ -51,15 +51,16 @@ var (
 
 // AgyAdapter indexes Antigravity CLI conversations under ~/.gemini/antigravity-cli/brain.
 type AgyAdapter struct {
-	home          string
-	parserVersion string
-	mu            sync.Mutex
-	reader        AgySummaryReader
-	hasSig        bool
-	lastSig       discovery.SQLiteSignature
-	lastRacy      bool
-	loadedAt      time.Time
-	rows          map[string]model.AgyConversationMeta
+	home            string
+	parserVersion   string
+	mu              sync.Mutex
+	reader          AgySummaryReader
+	hasSig          bool
+	lastSig         discovery.SQLiteSignature
+	lastRacy        bool
+	loadedAt        time.Time
+	rows            map[string]model.AgyConversationMeta
+	discoveryErrors []discovery.PathError
 }
 
 // NewAgyAdapter creates an agy adapter. Accepts either ~/.gemini/antigravity-cli or its brain subdir.
@@ -80,6 +81,10 @@ func (a *AgyAdapter) Kind() string          { return "agy_jsonl" }
 func (a *AgyAdapter) Agent() string         { return "agy" }
 func (a *AgyAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *AgyAdapter) DiscoveryErrors() []discovery.PathError {
+	return append([]discovery.PathError(nil), a.discoveryErrors...)
+}
+
 func (a *AgyAdapter) brainRoot() string {
 	return filepath.Join(a.home, "brain")
 }
@@ -94,9 +99,13 @@ func (a *AgyAdapter) WatchPaths(src SourceDescriptor) []string {
 }
 
 func (a *AgyAdapter) Discover(_ bool) ([]SourceDescriptor, error) {
+	a.discoveryErrors = nil
 	brain := a.brainRoot()
 	entries, err := os.ReadDir(brain)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
 		return nil, nil
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
@@ -111,7 +120,11 @@ func (a *AgyAdapter) Discover(_ bool) ([]SourceDescriptor, error) {
 		var transcript string
 		for _, cand := range agyTranscriptNames {
 			p := filepath.Join(logsDir, cand)
-			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			info, err := os.Stat(p)
+			if err != nil && !os.IsNotExist(err) {
+				a.discoveryErrors = append(a.discoveryErrors, discovery.PathError{Path: p, Err: err})
+			}
+			if err == nil && !info.IsDir() {
 				transcript = p
 				break
 			}

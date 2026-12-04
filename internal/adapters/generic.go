@@ -38,6 +38,8 @@ func (a *GenericAdapter) Kind() string          { return "generic_jsonl" }
 func (a *GenericAdapter) Agent() string         { return a.agent }
 func (a *GenericAdapter) ParserVersion() string { return a.parserVersion }
 
+func (a *GenericAdapter) DiscoveryErrors() []discovery.PathError { return a.tree.Errors() }
+
 func (a *GenericAdapter) WatchPaths(src SourceDescriptor) []string {
 	return []string{src.Path}
 }

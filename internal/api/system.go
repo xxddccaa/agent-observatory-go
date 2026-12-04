@@ -37,9 +37,9 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	components := make(map[string]any, len(readiness.Components)+1)
 	for name, comp := range readiness.Components {
 		entry := map[string]any{
-			"status":          comp.Status,
-			"healthy":         comp.Healthy,
-			"runtime_status":  comp.Status,
+			"status":         comp.Status,
+			"healthy":        comp.Healthy,
+			"runtime_status": comp.Status,
 		}
 		if comp.Message != "" {
 			entry["message"] = redact.Strings(comp.Message)
@@ -55,6 +55,11 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 			entry["last_cycle"] = snap.LastCycle
 			entry["active_sessions"] = snap.ActiveSessions
 			entry["detected_agents"] = snap.DetectedAgents
+			rootErrors := snap.RootErrors
+			for errorIndex := range rootErrors {
+				rootErrors[errorIndex].Message = redact.Strings(rootErrors[errorIndex].Message)
+			}
+			entry["root_errors"] = rootErrors
 			if snap.LastError != "" {
 				entry["last_error"] = redact.Strings(snap.LastError)
 			}
