@@ -221,6 +221,62 @@ func TestIndexerClaudeAndGeminiSubagentsWithoutParentFKFailure(t *testing.T) {
 	}
 }
 
+func TestIndexerKeepsClaudeMessageIDsAcrossRewrite(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	root := t.TempDir()
+	source := filepath.Join(root, "session.jsonl")
+	original := `{"type":"user","uuid":"prompt","message":{"role":"user","content":"First step"}}` + "\n" +
+		`{"type":"assistant","uuid":"reply","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking"},{"type":"text","text":"old"}]}}` + "\n"
+	if err := os.WriteFile(source, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx := New(store, Options{CustomAdapters: []adapters.Adapter{adapters.NewClaudeAdapter(root)}})
+	read := func(full bool) (model.SessionDetail, []model.Message) {
+		t.Helper()
+		stats, err := idx.RunOnce(ctx, full)
+		if err != nil || stats.Indexed != 1 {
+			t.Fatalf("index failed: %+v, %v", stats, err)
+		}
+		sessions, err := store.ListSessions(ctx, model.SessionListFilter{Limit: 5})
+		if err != nil || len(sessions.Sessions) != 1 {
+			t.Fatalf("expected one session: %+v, %v", sessions, err)
+		}
+		id := sessions.Sessions[0].ID
+		detail, err := store.GetSession(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, err := store.ListSessionMessages(ctx, id)
+		if err != nil || len(messages) != 3 {
+			t.Fatalf("expected three messages: %+v, %v", messages, err)
+		}
+		return detail, messages
+	}
+	before, oldMessages := read(true)
+	if err := os.WriteFile(source, []byte(strings.Replace(original, `"old"`, `"new"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changedTime := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(source, changedTime, changedTime); err != nil {
+		t.Fatal(err)
+	}
+	after, newMessages := read(false)
+	oldEvent, newEvent := oldMessages[2].EventID, newMessages[2].EventID
+	if before.UpdatedAt == after.UpdatedAt || newMessages[2].Text != "new" || oldEvent == nil || newEvent == nil || *oldEvent == *newEvent {
+		t.Fatalf("expected a new projection from rebuilt events, got %s with %+v", after.UpdatedAt, newMessages)
+	}
+	for index, oldMessage := range oldMessages {
+		if oldMessage.ID != newMessages[index].ID {
+			t.Errorf("message %d changed ID after rebuild: %s → %s", index, oldMessage.ID, newMessages[index].ID)
+		}
+	}
+}
+
 func TestIndexerIngestsXDCodePiAndDshTogether(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, t.TempDir())

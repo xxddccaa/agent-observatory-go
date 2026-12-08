@@ -25,7 +25,7 @@ func NewClaudeAdapter(projectsDir string) *ClaudeAdapter {
 	expanded := discovery.ExpandPath(projectsDir)
 	return &ClaudeAdapter{
 		root:          expanded,
-		parserVersion: "1",
+		parserVersion: "2",
 		tree:          discovery.NewTreeCache(expanded, "*.jsonl", nil),
 	}
 }
@@ -267,6 +267,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 		turns       []model.AgentTurn
 		messages    []model.Message
 		toolsByCall = make(map[string]*model.ToolCall)
+		uuidCounts  = make(map[string]int)
 		toolOrder   []string
 		currentTurn *model.AgentTurn
 		sequence    int
@@ -284,6 +285,12 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 			}
 		}
 		raw := decodeObjectMap(ev.RawJSON)
+		uuid := strField(raw, "uuid")
+		eventKey := fmt.Sprintf("event:%d", ev.EventIndex)
+		if uuid != "" {
+			uuidCounts[uuid]++
+			eventKey = fmt.Sprintf("uuid:%s:%d", uuid, uuidCounts[uuid])
+		}
 		typ := ""
 		if ev.TopLevelType != nil {
 			typ = *ev.TopLevelType
@@ -296,7 +303,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 				Agent:            sess.Agent,
 				AgentSessionID:   sess.ID,
 				TurnIndex:        len(turns),
-				TurnID:           strPtr(strField(raw, "uuid")),
+				TurnID:           strPtr(uuid),
 				Status:           "running",
 				StartedAt:        ev.EventTimestamp,
 				ValidationStatus: "unknown",
@@ -314,7 +321,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 			if text != "" {
 				evID := ev.ID
 				messages = append(messages, model.Message{
-					ID:             stableID("msg", fmt.Sprintf("%s:%d", sess.ID, ev.ID)),
+					ID:             stableID("msg", fmt.Sprintf("%s:%s:summary", sess.ID, eventKey)),
 					AgentSessionID: sess.ID,
 					TurnID:         turnPtrID(currentTurn),
 					EventID:        &evID,
@@ -332,7 +339,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 			}
 		}
 
-		for _, block := range blocks {
+		for blockIndex, block := range blocks {
 			kind := strField(block, "type")
 			switch kind {
 			case "text":
@@ -348,7 +355,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 					evID := ev.ID
 					tid := currentTurn.ID
 					messages = append(messages, model.Message{
-						ID:             stableID("msg", fmt.Sprintf("%d:%d", ev.ID, sequence)),
+						ID:             stableID("msg", fmt.Sprintf("%s:%s:%d", sess.ID, eventKey, blockIndex)),
 						AgentSessionID: sess.ID,
 						TurnID:         &tid,
 						EventID:        &evID,
@@ -370,7 +377,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 					evID := ev.ID
 					tid := currentTurn.ID
 					messages = append(messages, model.Message{
-						ID:             stableID("msg", fmt.Sprintf("%d:%d", ev.ID, sequence)),
+						ID:             stableID("msg", fmt.Sprintf("%s:%s:%d", sess.ID, eventKey, blockIndex)),
 						AgentSessionID: sess.ID,
 						TurnID:         &tid,
 						EventID:        &evID,
@@ -389,7 +396,7 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 			case "tool_use":
 				callID := strField(block, "id")
 				if callID == "" {
-					callID = fmt.Sprintf("%d:%d", ev.ID, sequence)
+					callID = fmt.Sprintf("%s:%d", eventKey, blockIndex)
 				}
 				if _, exists := toolsByCall[callID]; exists {
 					continue
