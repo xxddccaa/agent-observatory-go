@@ -78,4 +78,46 @@ $$
     expect(html).toContain('<pre data-language="python">');
     expect(html).toContain('class="katex-display"');
   });
+
+  it("keeps both diagram fence aliases as escaped source outside syntax highlighting", () => {
+    const renderer = createMarkdownRenderer(() => { throw new Error("Expected a diagram fence"); });
+    const source = 'sequenceDiagram\nA->>B: </code><img src="remote" onerror="alert(1)"> & text';
+    const container = document.createElement("div");
+    container.innerHTML = renderer(`result\n\n\`\`\`Mermaid\n${source}\n\`\`\`\n\n\`\`\`mmd\nflowchart TD\n\`\`\``, "result");
+
+    expect(container.querySelector("mark")?.textContent).toBe("result");
+    expect([...container.querySelectorAll("[data-mermaid] code")].map((code) => code.textContent))
+      .toEqual([`${source}\n`, "flowchart TD\n"]);
+    expect(container.querySelector("img, [onerror]")).toBeNull();
+  });
+
+  it("renders a flowchart wrapped in a Markdown fence while preserving mixed examples as source", () => {
+    const source = 'flowchart TD\n  A["Start & check"] --> B[Done]';
+    const diagram = ["```mermaid", source, "```"].join("\n");
+    const wrap = (content: string) => ["````markdown", content, "````"].join("\n");
+    const container = document.createElement("div");
+    container.innerHTML = renderMarkdown([
+      wrap(diagram),
+      wrap(`Here is a Markdown example.\n\n${diagram}`),
+      wrap(`${diagram}\n\n[example]: https://example.com`),
+      wrap(diagram.slice(0, -3)),
+    ].join("\n\n"));
+
+    expect([...container.querySelectorAll("[data-mermaid] code")].map((code) => code.textContent))
+      .toEqual([`${source}\n`]);
+    expect([...container.querySelectorAll(".language-markdown")]).toHaveLength(3);
+  });
+
+  it("renders a wrapped table, keeping mixed examples, code and raw HTML safe", () => {
+    const table = "| Key | Value |\n| --- | --- |\n| evidence | `scope_hash` <img src=remote> |";
+    const wrap = (source: string) => ["```markdown", source, "```"].join("\n");
+    const container = document.createElement("div");
+    container.innerHTML = renderMarkdown([wrap(table), wrap(`${table}\n\nAdditional example prose`)].join("\n\n"), "evidence");
+
+    expect(container.querySelectorAll("table")).toHaveLength(1);
+    expect(container.querySelector("table mark")?.textContent).toBe("evidence");
+    expect(container.querySelector("table code")?.textContent).toBe("scope_hash");
+    expect(container.querySelector("table img")).toBeNull();
+    expect(container.querySelector(".language-markdown")?.textContent).toContain("Additional example prose");
+  });
 });

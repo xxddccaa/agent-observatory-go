@@ -21,6 +21,8 @@ const insightsApi = vi.hoisted(() => ({
 const sessionMarkdown = vi.hoisted(() => ({
   createSessionMarkdownRenderer: vi.fn(),
 }));
+const drawMermaidSvg = vi.hoisted(() => vi.fn());
+vi.mock("../markdown/mermaid-frame-client", () => ({ drawMermaidSvg }));
 
 vi.mock("../api/history", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/history")>();
@@ -71,7 +73,8 @@ function message(overrides: Record<string, unknown>) {
 async function flush() {
   await Promise.resolve();
   await nextTick();
-  await new Promise((resolve) => window.setTimeout(resolve, 0));
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise((resolve) => window.setTimeout(resolve, 0));
   await nextTick();
 }
 
@@ -96,7 +99,7 @@ async function mountDetail() {
   app.use(router);
   app.mount(root);
   await flush();
-  return { app, root };
+  return { app, root, router };
 }
 
 function asyncRenderer(htmlMarker = "data-session-rendered"): SessionMarkdownRenderer & {
@@ -122,6 +125,7 @@ beforeEach(() => {
     turn_count: 1,
     total_tokens: 10,
     is_ongoing: false,
+    updated_at: "v1",
   });
   historyApi.getMessages.mockResolvedValue({
     messages: [
@@ -139,6 +143,384 @@ beforeEach(() => {
         markdown_text: "## Rich result\n\n- one\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```javascript\nconst answer = \"yes\";\n```\n\n<script>alert(1)</script>",
       }),
     ],
+  });
+});
+
+describe("live session detail", () => {
+  let height: number;
+  let scrollTop: number;
+  let hidden: boolean;
+  let mounted: Awaited<ReturnType<typeof mountDetail>> | undefined;
+
+  function revision(updated_at: string) {
+    historyApi.getHistory.mockResolvedValue({ id: "session-1", thread_id: "session-1", updated_at });
+  }
+
+  function buttons() {
+    return [...mounted!.root.querySelectorAll<HTMLButtonElement>("button")];
+  }
+
+  function click(label: string) {
+    buttons().find((button) => button.textContent?.trim() === label || button.ariaLabel === label)!.click();
+  }
+
+  async function poll() {
+    await vi.advanceTimersByTimeAsync(2000);
+    await nextTick();
+  }
+
+  function pendingUntilAbort(signal: AbortSignal) {
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    historyApi.getTools.mockReset();
+    historyApi.searchSession.mockReset();
+    height = 2000;
+    scrollTop = 1200;
+    hidden = false;
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const pageHeight = () => height + (mounted?.root.querySelector("#msg-assistant-2, #tool-tool-2") ? 600 : 0);
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(pageHeight);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(768);
+    vi.spyOn(window, "scrollY", "get").mockImplementation(() => scrollTop);
+    vi.spyOn(window, "scrollTo").mockImplementation((options) => {
+      const position = (options as ScrollToOptions).top ?? 0;
+      scrollTop = Math.min(position, pageHeight() - 768);
+    });
+  });
+
+  afterEach(() => {
+    mounted?.app.unmount();
+    mounted = undefined;
+    vi.useRealTimers();
+  });
+
+  it("defaults to the diagram, toggles source and exposes fullscreen when supported", async () => {
+    const source = "```mermaid\nsequenceDiagram\nA->>B: controls\n```";
+    drawMermaidSvg.mockResolvedValue('<svg viewBox="0 0 1200 220"><title>Controls</title></svg>');
+    const fullscreen = vi.fn().mockResolvedValue(undefined);
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "diagram-controls", text: source })] });
+    Object.defineProperty(document, "fullscreenEnabled", { value: true, configurable: true });
+    Object.defineProperty(HTMLElement.prototype, "requestFullscreen", { value: fullscreen, configurable: true });
+    try {
+      mounted = await mountDetail();
+      const fallback = mounted.root.querySelector<HTMLPreElement>(".mermaid-source")!;
+      expect(fallback.hidden).toBe(true);
+      expect(mounted.root.querySelector(".mermaid-canvas img")?.getAttribute("width")).toBe("1200");
+      click("Source");
+      expect(fallback.hidden).toBe(false);
+      expect(fallback.textContent).toContain("A->>B: controls");
+      click("Diagram");
+      expect(fallback.hidden).toBe(true);
+      click("Fullscreen");
+      expect(fullscreen).toHaveBeenCalledOnce();
+    } finally {
+      Reflect.deleteProperty(document, "fullscreenEnabled");
+      Reflect.deleteProperty(HTMLElement.prototype, "requestFullscreen");
+    }
+  });
+
+  it("keeps invalid source, reuses diagrams through search and ignores pending diagrams removed by filtering or navigation", async () => {
+    const pending = deferred<string>();
+    drawMermaidSvg.mockImplementation(async (source: string) => {
+      if (source.includes("invalid example")) throw new Error("bad syntax");
+      return pending.promise;
+    });
+    const invalid = "```mmd\ninvalid example\n```";
+    const diagram = "```mmd\nsequenceDiagram\nA->>B: delayed example\n```";
+    historyApi.getMessages.mockResolvedValue({ messages: [
+      message({ id: "invalid", role: "user", text: invalid }),
+      message({ id: "delayed", text: `Search entry\n\n${diagram}` }),
+    ] });
+    mounted = await mountDetail();
+    expect(mounted.root.querySelector("#msg-invalid .mermaid-error")?.textContent).toContain("Showing source");
+    expect(mounted.root.querySelector<HTMLPreElement>("#msg-invalid .mermaid-source")?.hidden).toBe(false);
+    const original = mounted.root.querySelector("#msg-delayed [data-mermaid]")!;
+    historyApi.searchSession.mockResolvedValue({ matches: [] });
+    const search = mounted.root.querySelector<HTMLInputElement>(".search-input")!;
+    search.value = "Search";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(250);
+    const highlighted = mounted.root.querySelector("#msg-delayed [data-mermaid]")!;
+    expect(highlighted).toBe(original);
+    expect(mounted.root.querySelector("#msg-delayed mark")?.textContent).toBe("Search");
+    click("User");
+    await flush();
+    expect(mounted.root.querySelector("#msg-delayed")).toBeNull();
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "new-session", text: "New session" })] });
+    await mounted.router.push("/history/session-2");
+    await flush();
+
+    pending.resolve('<svg viewBox="0 0 400 300"><title>Stale diagram</title></svg>');
+    await flush();
+    expect(original.querySelector("img")).toBeNull();
+    expect(highlighted.querySelector("img")).toBeNull();
+    expect(mounted.root.querySelector(".mermaid-canvas")).toBeNull();
+  });
+
+  it("updates existing and new messages in place and follows within 80 px of the bottom", async () => {
+    const renderer = asyncRenderer();
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(renderer);
+    mounted = await mountDetail();
+    const original = mounted.root.querySelector("#msg-assistant-1");
+    expect(window.scrollTo).not.toHaveBeenCalled();
+    await poll();
+    expect(historyApi.getMessages).toHaveBeenCalledTimes(1);
+
+    const pending = deferred<{ messages: ReturnType<typeof message>[] }>();
+    revision("v2");
+    historyApi.getMessages.mockReturnValueOnce(pending.promise);
+    await poll();
+    expect(mounted.root.querySelector("#msg-assistant-1")).toBe(original);
+    expect(mounted.root.textContent).not.toContain("Loading…");
+    pending.resolve({ messages: [
+      message({ id: "assistant-1", text: "Revised message" }),
+      message({ id: "assistant-2", text: "New message" }),
+    ] });
+    await flush();
+    expect(mounted.root.querySelector("#msg-assistant-1")).toBe(original);
+    expect(original?.textContent).toContain("Revised message");
+    expect(mounted.root.querySelector("#msg-assistant-2")?.textContent).toContain("New message");
+    expect(scrollTop).toBe(1832);
+    expect(renderer.clearCache).not.toHaveBeenCalled();
+  });
+
+  it("keeps the visible row, query and filter while reading, and resumes follow on demand", async () => {
+    mounted = await mountDetail();
+    click("Assistant");
+    const search = mounted.root.querySelector<HTMLInputElement>(".search-input")!;
+    search.value = "result";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    historyApi.searchSession.mockResolvedValue({ matches: [{ kind: "message", id: "assistant-1", snippet: "result" }] });
+    await vi.advanceTimersByTimeAsync(250);
+    scrollTop = 300;
+    const row = mounted.root.querySelector("#msg-assistant-1")!;
+    vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => {
+      const top = 340 + (mounted!.root.querySelector("#msg-inserted") ? 150 : 0) - scrollTop;
+      return new DOMRect(0, top, 300, 300);
+    });
+    revision("v2");
+    historyApi.getMessages.mockResolvedValue({ messages: [
+      message({ id: "inserted", text: "Inserted" }),
+      message({ id: "assistant-1", text: "Revised result" }),
+      message({ id: "hidden", role: "user", text: "Hidden by filter" }),
+    ] });
+    await poll();
+    expect(scrollTop).toBe(450);
+    expect(row.getBoundingClientRect().top).toBe(40);
+    expect(mounted.root.querySelector("#msg-hidden")).toBeNull();
+    expect(search.value).toBe("result");
+    expect(mounted.root.querySelector(".match-snippet")?.textContent).toBe("result");
+    expect(row.querySelector("mark")?.textContent).toBe("result");
+
+    click("有新内容 · 查看最新");
+    await flush();
+    expect(scrollTop).toBe(1232);
+    expect(mounted.root.textContent).not.toContain("查看最新");
+    revision("v3");
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "assistant-3", text: "Latest" })] });
+    await poll();
+    expect(window.scrollTo).toHaveBeenLastCalledWith({ top: 2000, behavior: "auto" });
+    expect(mounted.root.querySelector("#msg-assistant-3")?.textContent).toContain("Latest");
+  });
+
+  it("refreshes tool state in place and loads stale tabs only when opened", async () => {
+    historyApi.getTools.mockResolvedValue({ tools: [{ id: "tool-1", tool_name: "apply_patch", status: "running" }] });
+    mounted = await mountDetail();
+    click("Tools");
+    await flush();
+    const tool = mounted.root.querySelector("#tool-tool-1");
+    revision("v2");
+    historyApi.getTools.mockResolvedValue({ tools: [{ id: "tool-1", tool_name: "apply_patch", status: "completed" }] });
+    await poll();
+    expect(tool?.textContent).toContain("completed");
+    expect(mounted.root.querySelector("#tool-tool-1")).toBe(tool);
+    expect(historyApi.getMessages).toHaveBeenCalledTimes(1);
+    click("Diff");
+    await flush();
+    expect(historyApi.getTools).toHaveBeenCalledTimes(2);
+    click("Conversation");
+    await flush();
+    expect(historyApi.getMessages).toHaveBeenCalledTimes(2);
+  });
+
+  it("follows when an opened cached tab grows and only reports visible Diff changes", async () => {
+    const tool = { id: "tool-1", tool_name: "apply_patch", status: "running", command_text: "Patch body" };
+    historyApi.getTools.mockResolvedValue({ tools: [tool] });
+    mounted = await mountDetail();
+    click("Tools");
+    await flush();
+    click("Conversation");
+    await flush();
+    revision("v2");
+    await poll();
+
+    const other = { ...tool, id: "tool-2" };
+    historyApi.getTools.mockResolvedValue({ tools: [tool, other] });
+    click("Tools");
+    await flush();
+    expect(scrollTop).toBe(1832);
+
+    click("Diff");
+    await flush();
+    scrollTop = 300;
+    revision("v3");
+    historyApi.getTools.mockResolvedValue({ tools: [{ ...tool, status: "completed" }, other] });
+    await poll();
+    expect(mounted.root.querySelector(".live-jump")).toBeNull();
+
+    const inflight = deferred<{ tools: typeof tool[] }>();
+    click("Tools");
+    await flush();
+    revision("v4");
+    historyApi.getTools.mockReturnValueOnce(inflight.promise);
+    await poll();
+    click("Diff");
+    await flush();
+    inflight.resolve({ tools: [{ ...tool, command_text: "Updated patch body" }, other] });
+    await flush();
+    expect(mounted.root.querySelector(".diff")?.textContent).toBe("Updated patch body");
+    expect(mounted.root.querySelector(".live-jump")).not.toBeNull();
+  });
+
+  it("does not rerender unchanged Markdown when refreshed responses contain new objects", async () => {
+    const renderer = asyncRenderer();
+    const render = vi.spyOn(renderer, "render");
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(renderer);
+    const original = message({ id: "stable", text: "```go\nvar cached = 1\n```" });
+    historyApi.getMessages.mockResolvedValue({ messages: [original] });
+    mounted = await mountDetail();
+    const code = mounted.root.querySelector("#msg-stable pre");
+    expect(code).not.toBeNull();
+    render.mockClear();
+
+    revision("v2");
+    historyApi.getMessages.mockResolvedValue({ messages: [{ ...original }, message({ id: "new", text: "Added" })] });
+    await poll();
+    expect(mounted.root.querySelector("#msg-stable pre")).toBe(code);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(render).toHaveBeenCalledWith("Added", "");
+
+    render.mockClear();
+    revision("v3");
+    historyApi.getMessages.mockResolvedValue({ messages: [
+      message({ id: "new", text: "Added" }), { ...original },
+    ] });
+    await poll();
+    expect(mounted.root.querySelector("#msg-stable pre")).toBe(code);
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it("aborts a stalled request at its deadline, keeps the data and retries", async () => {
+    mounted = await mountDetail();
+    historyApi.getHistory.mockImplementationOnce((_id: string, signal: AbortSignal) => pendingUntilAbort(signal));
+    await poll();
+    const stalled = historyApi.getHistory.mock.calls[1][1] as AbortSignal;
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(stalled.aborted).toBe(false);
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stalled.aborted).toBe(true);
+    expect(mounted.root.querySelector("#msg-assistant-1")).not.toBeNull();
+    expect(mounted.root.textContent).toContain("自动重试");
+
+    revision("v2");
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "after-timeout", text: "Recovered" })] });
+    await poll();
+    expect(mounted.root.querySelector("#msg-after-timeout")).not.toBeNull();
+    expect(mounted.root.textContent).not.toContain("自动重试");
+  });
+
+  it("cancels the in-flight poll on hide and refreshes on show before the old deadline", async () => {
+    mounted = await mountDetail();
+    revision("v2");
+    historyApi.getMessages.mockImplementationOnce((_id: string, signal: AbortSignal) => pendingUntilAbort(signal));
+    await poll();
+    const stalled = historyApi.getMessages.mock.calls[1][1] as AbortSignal;
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(stalled.aborted).toBe(true);
+    await flush();
+    expect(mounted.root.textContent).not.toContain("自动重试");
+
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "visible", text: "Visible" })] });
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flush();
+    expect(mounted.root.querySelector("#msg-visible")).not.toBeNull();
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(3);
+  });
+
+  it("pauses when hidden, resumes immediately, and retries a failed tab refresh", async () => {
+    mounted = await mountDetail();
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await poll();
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(1);
+
+    revision("v2");
+    historyApi.getMessages.mockRejectedValueOnce(new Error("offline"));
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flush();
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(2);
+    expect(mounted.root.querySelector("#msg-assistant-1")).not.toBeNull();
+    expect(mounted.root.textContent).toContain("自动重试");
+
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "recovered", text: "Recovered" })] });
+    await poll();
+    expect(mounted.root.querySelector("#msg-recovered")).not.toBeNull();
+    expect(mounted.root.textContent).not.toContain("自动重试");
+  });
+
+  it("keeps a detected revision when the current tab fails so switching reads the latest data", async () => {
+    historyApi.getTools.mockResolvedValue({ tools: [{ id: "tool-1", tool_name: "exec_command", status: "running" }] });
+    mounted = await mountDetail();
+    click("Tools");
+    await flush();
+    click("Conversation");
+    await flush();
+
+    revision("v2");
+    historyApi.getMessages.mockRejectedValueOnce(new Error("offline"));
+    await poll();
+    expect(mounted.root.textContent).toContain("自动重试");
+
+    historyApi.getTools.mockResolvedValue({ tools: [{ id: "tool-1", tool_name: "exec_command", status: "completed" }] });
+    click("Tools");
+    await flush();
+    expect(mounted.root.querySelector("#tool-tool-1")?.textContent).toContain("completed");
+  });
+
+  it("does not overlap polls and ignores responses after navigating to another session", async () => {
+    mounted = await mountDetail();
+    const pending = deferred<{ messages: ReturnType<typeof message>[] }>();
+    revision("v2");
+    historyApi.getMessages.mockReturnValueOnce(pending.promise);
+    await poll();
+    await poll();
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(2);
+    const signal = historyApi.getMessages.mock.calls[1][1] as AbortSignal;
+
+    historyApi.getHistory.mockResolvedValue({ id: "session-2", thread_id: "session-2", updated_at: "other" });
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "other", text: "Other session" })] });
+    await mounted.router.push("/history/session-2");
+    await flush();
+    expect(signal.aborted).toBe(true);
+    pending.resolve({ messages: [message({ id: "wrong", text: "Previous session" })] });
+    await flush();
+    expect(mounted.root.querySelector("#msg-other")).not.toBeNull();
+    expect(mounted.root.querySelector("#msg-wrong")).toBeNull();
+
+    await mounted.router.push("/history");
+    await flush();
+    await poll();
+    expect(historyApi.getHistory).toHaveBeenCalledTimes(3);
   });
 });
 

@@ -325,14 +325,14 @@ export function getInsightsSources(filters?: InsightFilters): Promise<InsightsSo
   );
 }
 
-export function getSessionTimeline(sessionId: string): Promise<SessionTimeline> {
+export function getSessionTimeline(sessionId: string, signal?: AbortSignal): Promise<SessionTimeline> {
   return get<SessionTimeline>(
-    `/api/insights/sessions/${encodeURIComponent(sessionId)}/timeline`
+    `/api/insights/sessions/${encodeURIComponent(sessionId)}/timeline`, signal
   );
 }
 
-export function getInsightEvidence(evidenceId: string): Promise<InsightEvidence> {
-  return get<InsightEvidence>(`/api/insights/evidence/${encodeURIComponent(evidenceId)}`);
+export function getInsightEvidence(evidenceId: string, signal?: AbortSignal): Promise<InsightEvidence> {
+  return get<InsightEvidence>(`/api/insights/evidence/${encodeURIComponent(evidenceId)}`, signal);
 }
 
 export function listInsightEvidence(

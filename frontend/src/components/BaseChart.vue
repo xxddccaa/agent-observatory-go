@@ -59,6 +59,7 @@ const props = withDefaults(
     emptyText?: string;
     label: string;
     height?: number | string;
+    zoomOrigin?: number;
   }>(),
   {
     loading: false,
@@ -80,6 +81,14 @@ const normalizedHeight = computed(() =>
 let chart: ECharts | null = null;
 let observer: ResizeObserver | null = null;
 let media: MediaQueryList | null = null;
+let previousZoomOrigin: number | undefined;
+
+interface ZoomRange {
+  start: number;
+  end: number;
+  startValue: number;
+  endValue: number;
+}
 
 function cssColor(name: string, fallback: string): string {
   if (!chartElement.value) return fallback;
@@ -128,7 +137,26 @@ function render() {
     chart = init(chartElement.value, undefined, { renderer: "canvas" });
     chart.on("click", (params: unknown) => emit("chartClick", params));
   }
-  chart.setOption(themedOption(), { notMerge: true });
+  const option = themedOption();
+  if (props.zoomOrigin !== undefined && previousZoomOrigin !== undefined && Array.isArray(option.dataZoom)) {
+    const zooms = chart.getOption()?.dataZoom as ZoomRange[] | undefined;
+    const shift = previousZoomOrigin - props.zoomOrigin;
+    option.dataZoom = option.dataZoom.map((config, index) => {
+      const zoom = zooms?.[index];
+      if (!zoom || (zoom.start === 0 && zoom.end === 100)
+        || !Number.isFinite(zoom.startValue) || !Number.isFinite(zoom.endValue)) {
+        return config;
+      }
+      return {
+        ...config,
+        startValue: zoom.startValue + shift,
+        endValue: zoom.endValue + shift,
+        rangeMode: ["value", "value"],
+      };
+    });
+  }
+  chart.setOption(option, { notMerge: true });
+  previousZoomOrigin = props.zoomOrigin;
   if (props.loading) chart.showLoading("default", { text: "Loading", color: cssColor("--accent", "#6e9ff8") });
   else chart.hideLoading();
 }
@@ -148,7 +176,7 @@ function downloadPng(filename = "agent-observatory-insight.png") {
 defineExpose({ downloadPng, resize });
 
 watch(
-  () => [props.option, props.loading, props.empty, props.error],
+  () => [props.option, props.loading, props.empty, props.error, props.zoomOrigin],
   () => void nextTick(render),
   { deep: true }
 );

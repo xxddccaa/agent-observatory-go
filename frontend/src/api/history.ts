@@ -186,33 +186,33 @@ export function listHistory(options: {
   return get<HistoryList>(`/api/sessions${suffix}`);
 }
 
-export function getHistory(id: string): Promise<HistoryDetail> {
-  return get<HistoryDetail>(`/api/sessions/${encodeURIComponent(id)}`);
+export function getHistory(id: string, signal?: AbortSignal): Promise<HistoryDetail> {
+  return get<HistoryDetail>(`/api/sessions/${encodeURIComponent(id)}`, signal);
 }
 
-export function getMessages(id: string): Promise<{ messages: HistoryMessage[] }> {
-  return get(`/api/sessions/${encodeURIComponent(id)}/messages`);
+export function getMessages(id: string, signal?: AbortSignal): Promise<{ messages: HistoryMessage[] }> {
+  return get(`/api/sessions/${encodeURIComponent(id)}/messages`, signal);
 }
 
-export function getEvents(id: string): Promise<{ events: HistoryEvent[] }> {
-  return get(`/api/sessions/${encodeURIComponent(id)}/events`);
+export function getEvents(id: string, signal?: AbortSignal): Promise<{ events: HistoryEvent[] }> {
+  return get(`/api/sessions/${encodeURIComponent(id)}/events`, signal);
 }
 
-export function getTools(id: string): Promise<{ tools: HistoryTool[] }> {
-  return get(`/api/sessions/${encodeURIComponent(id)}/tools`);
+export function getTools(id: string, signal?: AbortSignal): Promise<{ tools: HistoryTool[] }> {
+  return get(`/api/sessions/${encodeURIComponent(id)}/tools`, signal);
 }
 
 /** Whole-session export rendered by the backend as plain text, Markdown, or JSON. */
-export function exportSession(id: string, format: ExportFormat): Promise<SessionExport> {
+export function exportSession(id: string, format: ExportFormat, signal?: AbortSignal): Promise<SessionExport> {
   return get<SessionExport>(
-    `/api/sessions/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`
+    `/api/sessions/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`, signal
   );
 }
 
 /** Full-text search across a session's indexed messages and tool calls. */
-export function searchSession(id: string, q: string): Promise<SessionSearch> {
+export function searchSession(id: string, q: string, signal?: AbortSignal): Promise<SessionSearch> {
   return get<SessionSearch>(
-    `/api/sessions/${encodeURIComponent(id)}/search?q=${encodeURIComponent(q)}`
+    `/api/sessions/${encodeURIComponent(id)}/search?q=${encodeURIComponent(q)}`, signal
   );
 }
 

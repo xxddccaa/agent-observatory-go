@@ -12,6 +12,7 @@
       :loading="loading"
       :error="error"
       :height="height"
+      :zoom-origin="start"
       label="Session activity waterfall. Select a bar to inspect its evidence."
       @chart-click="onClick"
     />

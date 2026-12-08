@@ -80,7 +80,7 @@
       </button>
     </nav>
 
-    <section class="tab-body">
+    <section ref="tabBody" class="tab-body">
       <div v-if="loading" class="empty">Loading…</div>
       <div v-else-if="error" class="empty error">{{ error }}</div>
 
@@ -105,7 +105,7 @@
         <article
           v-for="m in visibleMessages"
           :id="`msg-${m.id}`"
-          :key="m.id"
+          :key="`${sessionId}:${m.id}`"
           class="message"
           :class="{ 'message--reasoning': m.channel === 'reasoning' }"
           :data-role="m.role"
@@ -115,12 +115,12 @@
             <span v-if="m.channel === 'reasoning'" class="badge" data-tone="muted">reasoning summary</span>
             <button class="copy" @click="copy(m.copy_text)">Copy</button>
           </header>
-          <div
+          <ConversationMarkdown
             v-if="supportsMarkdown(m)"
             class="message-body"
             :class="[historyMarkdownStyles['markdown-body'], { 'reasoning-text': m.channel === 'reasoning' }]"
-            v-html="renderMessage(m)"
-          ></div>
+            :html="renderMessage(m)"
+          />
           <pre v-else :class="{ 'reasoning-text': m.channel === 'reasoning' }" v-html="highlightPlainText(m.text)"></pre>
         </article>
         <div v-if="messages.length === 0" class="empty">No structured messages indexed.</div>
@@ -205,16 +205,22 @@
       <template v-else-if="tab === 'diff'">
         <article v-for="t in diffs" :key="t.id" class="tool">
           <header>
-            <strong>{{ t.tool_name }}</strong>
-            <button class="copy" @click="copy(t.command_text || t.output_text || '')">Copy patch</button>
+            <strong>{{ t.name }}</strong>
+            <button class="copy" @click="copy(t.patch)">Copy patch</button>
           </header>
-          <pre class="diff">{{ t.command_text || t.output_text || "(no patch body)" }}</pre>
+          <pre class="diff">{{ t.patch || "(no patch body)" }}</pre>
         </article>
         <div v-if="diffs.length === 0" class="empty">No file-mutating tool calls (patches) indexed.</div>
       </template>
     </section>
+    <div class="live-controls">
+      <span v-if="refreshFailed" class="live-status" role="status">更新失败，正在自动重试</span>
+      <button v-if="hasNewContent" type="button" class="live-jump" @click="scrollToBoundary('bottom')">
+        有新内容 · 查看最新
+      </button>
+    </div>
     <div class="scroll-controls" aria-label="Page navigation">
-      <button type="button" class="scroll-control" aria-label="Scroll to top" title="Scroll to top" @click="scrollToBoundary('top')">
+      <button type="button" class="scroll-control" aria-label="Scroll to top" title="Scroll to top" @click="scrollToBoundary('top', 'smooth')">
         <ArrowUp :size="17" aria-hidden="true" />
       </button>
       <button type="button" class="scroll-control" aria-label="Scroll to bottom" title="Scroll to bottom" @click="scrollToBoundary('bottom')">
@@ -225,7 +231,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from "vue";
 import { useRoute } from "vue-router";
 import {
   Activity,
@@ -262,8 +268,10 @@ import {
 } from "../api/insights";
 import SessionWaterfall from "../components/SessionWaterfall.vue";
 import AgentBadge from "../components/AgentBadge.vue";
+import ConversationMarkdown from "../markdown/ConversationMarkdown";
 import historyMarkdownStyles from "../markdown/history.module.css";
 import { renderMarkdown } from "../markdown/render";
+import { enhanceMermaidBlock } from "../markdown/mermaid";
 import {
   createSessionMarkdownRenderer,
   type SessionMarkdownRenderer,
@@ -274,6 +282,7 @@ const route = useRoute();
 const sessionId = computed(() => props.id);
 
 type TabKey = "conversation" | "activity" | "timeline" | "tools" | "diff";
+type DataKey = Exclude<TabKey, "diff">;
 const tabs: { key: TabKey; label: string; icon: unknown }[] = [
   { key: "conversation", label: "Conversation", icon: MessagesSquare },
   { key: "activity", label: "Activity", icon: Activity },
@@ -286,14 +295,32 @@ const tab = ref<TabKey>("conversation");
 const loading = ref(false);
 const error = ref("");
 const meta = ref<HistoryDetail | null>(null);
-const messages = ref<HistoryMessage[]>([]);
+const messages = shallowRef<HistoryMessage[]>([]);
 const events = ref<HistoryEvent[]>([]);
 const tools = ref<HistoryTool[]>([]);
 const activitySpans = ref<ActivitySpan[]>([]);
 const activityError = ref("");
 const selectedEvidence = ref<InsightEvidence | null>(null);
-const loaded = new Set<TabKey>();
+const tabBody = ref<HTMLElement | null>(null);
+const diagramBlocks = new WeakSet<HTMLElement>();
+let followDiagramGrowth = false;
+const hasNewContent = ref(false);
+const refreshFailed = ref(false);
+const versions = new Map<DataKey, HistoryDetail["updated_at"]>();
+const REFRESH_TIMEOUT_MS = 8000;
+let observedMeta: HistoryDetail | null = null;
+let sessionRequests = new AbortController();
+let update: Promise<void> | undefined;
+let checkPending = false;
+let tabPending = false;
+let pollTimer: ReturnType<typeof setInterval> | undefined;
+let cancelPoll: (() => void) | undefined;
 const sessionRenderer = shallowRef<SessionMarkdownRenderer | null>(null);
+const messageHtml = new WeakMap<HistoryMessage, {
+  renderer: SessionMarkdownRenderer | null;
+  term: string;
+  html: string;
+}>();
 let rendererRequest = 0;
 let unmounted = false;
 
@@ -335,18 +362,109 @@ function setMessageFilter(filter: MessageFilter) {
   messageFilter.value = filter;
 }
 
-function scrollToBoundary(boundary: "top" | "bottom") {
+function nearBottom() {
+  const scrollingElement = document.scrollingElement ?? document.documentElement;
+  return scrollingElement.scrollHeight - window.scrollY - (scrollingElement.clientHeight || window.innerHeight) <= 80;
+}
+
+function onPageScroll() {
+  if (nearBottom()) {
+    if (window.scrollY > 0) followDiagramGrowth = true;
+    hasNewContent.value = false;
+  } else {
+    followDiagramGrowth = false;
+  }
+}
+
+function scrollToBoundary(boundary: "top" | "bottom", behavior: ScrollBehavior = "auto") {
+  followDiagramGrowth = boundary === "bottom";
+  if (boundary === "bottom") hasNewContent.value = false;
   const scrollingElement = document.scrollingElement ?? document.documentElement;
   window.scrollTo({
     top: boundary === "top" ? 0 : scrollingElement.scrollHeight,
-    behavior: "smooth",
+    behavior,
   });
 }
 
+const MESSAGE_BLOCKS = ".message-body :is(p, pre, h1, h2, h3, h4, h5, h6, li, tr, blockquote, hr, img, [data-mermaid]), .message > pre";
+
+function blockKey(block: Element) {
+  if (block.hasAttribute("data-mermaid")) return `diagram:${block.querySelector(".mermaid-source")?.textContent}`;
+  return `${block.tagName}:${block.getAttribute("src") ?? block.textContent}`;
+}
+
+function captureMessageBlocks(row: Element) {
+  const occurrences = new Map<string, number>();
+  const anchors: { block: Element; key: string; occurrence: number; top: number }[] = [];
+  for (const block of row.querySelectorAll(MESSAGE_BLOCKS)) {
+    const rect = block.getBoundingClientRect();
+    if (rect.top >= window.innerHeight) break;
+    const key = blockKey(block);
+    const occurrence = occurrences.get(key) ?? 0;
+    occurrences.set(key, occurrence + 1);
+    if (rect.bottom > 0) anchors.push({ block, key, occurrence, top: rect.top });
+  }
+  return () => {
+    if (!row.isConnected || !anchors.length) return undefined;
+    let blocks: Element[] | undefined;
+    for (const anchor of anchors) {
+      const block = anchor.block.isConnected ? anchor.block :
+        (blocks ??= [...row.querySelectorAll(MESSAGE_BLOCKS)]).filter(block => blockKey(block) === anchor.key)[anchor.occurrence];
+      if (block) return block.getBoundingClientRect().top - anchor.top;
+    }
+    return undefined;
+  };
+}
+
+function captureScroll({ announce = true, follow = true } = {}) {
+  if (follow && nearBottom()) return () => scrollToBoundary("bottom");
+
+  const scrollTop = window.scrollY;
+  const anchors: { row: Element; top: number; blockOffset?: () => number | undefined }[] = [];
+  for (const row of tabBody.value?.children ?? []) {
+    const rect = row.getBoundingClientRect();
+    if (rect.top >= window.innerHeight) break;
+    if (rect.bottom <= 0) continue;
+    const blockOffset = row.matches(".message") ? captureMessageBlocks(row) : undefined;
+    anchors.push({ row, top: rect.top, blockOffset });
+  }
+
+  return () => {
+    const anchor = anchors.find(({ row }) => row.isConnected);
+    const offset = anchor && (anchor.blockOffset?.() ?? anchor.row.getBoundingClientRect().top - anchor.top);
+    const top = offset === undefined ? scrollTop : window.scrollY + offset;
+    if (Math.abs(top - window.scrollY) >= 1) window.scrollTo({ top, behavior: "auto" });
+    if (announce) hasNewContent.value = !nearBottom();
+  };
+}
+
+function enhanceConversationDiagrams() {
+  const root = tabBody.value;
+  if (tab.value !== "conversation" || !root) return;
+  const { signal } = sessionRequests;
+  const blocks = [...root.querySelectorAll<HTMLElement>("[data-mermaid]")]
+    .filter((block) => !diagramBlocks.has(block))
+    .map((block) => {
+      const { top, bottom } = block.getBoundingClientRect();
+      return { block, distance: Math.max(0, -bottom, top - window.innerHeight) };
+    })
+    .sort((a, b) => a.distance - b.distance);
+  for (const { block } of blocks) {
+    diagramBlocks.add(block);
+    const isCurrent = () => !signal.aborted && tab.value === "conversation" && root.contains(block);
+    void enhanceMermaidBlock(block, isCurrent, (update, follow) => {
+      if (!isCurrent()) return;
+      const restore = captureScroll({ announce: false, follow: follow && followDiagramGrowth });
+      update();
+      restore();
+    });
+  }
+}
+
 const MUTATING = new Set(["apply_patch", "exec_command"]);
-const diffs = computed(() =>
-  tools.value.filter((t) => t.is_mutating || MUTATING.has(t.tool_name) || MUTATING.has(t.tool_kind))
-);
+const diffs = computed(() => tools.value
+  .filter((tool) => tool.is_mutating || MUTATING.has(tool.tool_name) || MUTATING.has(tool.tool_kind))
+  .map((tool) => ({ id: tool.id, name: tool.tool_name, patch: tool.command_text || tool.output_text || "" })));
 
 // --- Whole-session export -------------------------------------------------
 const exporting = ref<ExportFormat | "">("");
@@ -356,19 +474,23 @@ let noteTimer: ReturnType<typeof setTimeout> | undefined;
 const FORMAT_LABEL: Record<ExportFormat, string> = { text: "text", markdown: "Markdown", json: "JSON" };
 
 async function exportAndCopy(format: ExportFormat) {
+  const { signal } = sessionRequests;
   exporting.value = format;
   try {
-    const result = await exportSession(sessionId.value, format);
-    if (await copy(result.content)) {
+    const result = await exportSession(sessionId.value, format, signal);
+    if (signal.aborted) return;
+    const copied = await copy(result.content);
+    if (signal.aborted) return;
+    if (copied) {
       flashNote(`Copied ${FORMAT_LABEL[format]} to clipboard`);
     } else {
       download(result.filename, result.content);
       flashNote(`Downloaded ${result.filename}`);
     }
   } catch (cause) {
-    flashNote(cause instanceof Error ? cause.message : "Export failed");
+    if (!signal.aborted) flashNote(cause instanceof Error ? cause.message : "Export failed");
   } finally {
-    exporting.value = "";
+    if (!signal.aborted) exporting.value = "";
   }
 }
 
@@ -401,8 +523,10 @@ const searchNote = ref("");
 const matches = ref<SearchMatch[]>([]);
 const highlightTerm = ref("");
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
+let searchRequest = 0;
 
 watch(query, (value) => {
+  const request = ++searchRequest;
   clearTimeout(searchTimer);
   const term = value.trim();
   if (!term) {
@@ -414,17 +538,22 @@ watch(query, (value) => {
     return;
   }
   searching.value = true;
-  searchTimer = setTimeout(() => runSearch(term), 250);
+  searchTimer = setTimeout(() => runSearch(term, request), 250);
 });
 
-async function runSearch(term: string) {
+async function runSearch(term: string, request: number) {
+  const { signal } = sessionRequests;
+  const current = () => !signal.aborted && request === searchRequest;
   searching.value = true;
   searchError.value = "";
   searchNote.value = "";
   try {
-    matches.value = (await searchSession(sessionId.value, term)).matches;
+    const result = await searchSession(sessionId.value, term, signal);
+    if (!current()) return;
+    matches.value = result.matches;
     highlightTerm.value = term;
   } catch (cause) {
+    if (!current()) return;
     // Graceful degradation: filter what we've already loaded client-side so
     // the box stays useful even before the server search endpoint is live.
     const local = localMatches(term);
@@ -433,7 +562,7 @@ async function runSearch(term: string) {
     if (local.length) searchNote.value = "server search unavailable — showing local results";
     else searchError.value = cause instanceof Error ? cause.message : "Search failed";
   } finally {
-    searching.value = false;
+    if (current()) searching.value = false;
   }
 }
 
@@ -462,10 +591,13 @@ function snippet(text: string, needle: string): string {
 }
 
 async function gotoMatch(match: SearchMatch) {
+  const { signal } = sessionRequests;
   const target: TabKey = match.kind === "tool" ? "tools" : "conversation";
   if (tab.value !== target) await select(target);
+  if (signal.aborted || tab.value !== target) return;
   highlightTerm.value = query.value.trim();
   await nextTick();
+  if (signal.aborted || tab.value !== target) return;
   const el = document.getElementById(`${match.kind === "tool" ? "tool" : "msg"}-${match.id}`);
   if (el) {
     el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -496,11 +628,17 @@ function supportsMarkdown(message: HistoryMessage): boolean {
 }
 
 function renderMessage(message: HistoryMessage): string {
+  const renderer = sessionRenderer.value;
+  const term = highlightTerm.value;
+  const cached = messageHtml.get(message);
+  if (cached && cached.renderer === renderer && cached.term === term) return cached.html;
+
   const source = message.channel === "reasoning"
     ? message.text
     : message.markdown_text || message.text;
-  return sessionRenderer.value?.render(source, highlightTerm.value)
-    ?? renderMarkdown(source, highlightTerm.value);
+  const html = renderer?.render(source, term) ?? renderMarkdown(source, term);
+  messageHtml.set(message, { renderer, term, html });
+  return html;
 }
 
 function loadSessionRenderer(): void {
@@ -537,11 +675,7 @@ function onBoundaryKey(event: KeyboardEvent) {
   }
 
   event.preventDefault();
-  const scrollingElement = document.scrollingElement ?? document.documentElement;
-  window.scrollTo({
-    top: event.key === "Home" ? 0 : scrollingElement.scrollHeight,
-    behavior: "auto",
-  });
+  scrollToBoundary(event.key === "Home" ? "top" : "bottom");
 }
 
 // --- Formatting -----------------------------------------------------------
@@ -569,82 +703,224 @@ async function copy(value: string): Promise<boolean> {
 }
 
 // --- Loading --------------------------------------------------------------
-async function select(next: TabKey) {
-  tab.value = next;
-  await loadTab(next);
+function dataKey(which: TabKey): DataKey {
+  return which === "diff" ? "tools" : which;
 }
 
-async function loadTab(which: TabKey) {
-  const key: TabKey = which === "diff" ? "tools" : which;
-  if (loaded.has(key)) return;
-  loading.value = true;
-  error.value = "";
-  try {
-    if (key === "conversation") messages.value = (await getMessages(sessionId.value)).messages;
-    else if (key === "activity") {
-      activitySpans.value = (await getSessionTimeline(sessionId.value)).spans;
-    }
-    else if (key === "timeline") events.value = (await getEvents(sessionId.value)).events;
-    else if (key === "tools") tools.value = (await getTools(sessionId.value)).tools;
-    loaded.add(key);
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "Failed to load session data";
-  } finally {
-    loading.value = false;
+function select(next: TabKey) {
+  if (tab.value !== next) {
+    tab.value = next;
+    hasNewContent.value = false;
+    loading.value = !versions.has(dataKey(next));
+    error.value = "";
   }
+  return queueUpdate();
+}
+
+function sameRows<Row>(before: Row[], after: Row[]) {
+  return before.length === after.length && after.every((row, index) =>
+    row === before[index] || JSON.stringify(row) === JSON.stringify(before[index]));
+}
+
+function replaceRows<Row>(target: Ref<Row[]>, rows: Row[]) {
+  if (sameRows(target.value, rows)) return false;
+  target.value = rows;
+  return true;
+}
+
+function replaceMessages(rows: HistoryMessage[]) {
+  const previous = new Map(messages.value.map((message) => [message.id, message]));
+  const next = rows.map((message) => {
+    const existing = previous.get(message.id);
+    return existing && JSON.stringify(existing) === JSON.stringify(message) ? existing : message;
+  });
+  if (next.length === messages.value.length && next.every((message, index) => message === messages.value[index])) return false;
+  messages.value = next;
+  return true;
+}
+
+async function readTab(key: DataKey, id: string, signal: AbortSignal): Promise<() => boolean> {
+  switch (key) {
+    case "conversation": {
+      const result = await getMessages(id, signal);
+      return () => replaceMessages(result.messages);
+    }
+    case "activity": {
+      const result = await getSessionTimeline(id, signal);
+      return () => replaceRows(activitySpans, result.spans);
+    }
+    case "timeline": {
+      const result = await getEvents(id, signal);
+      return () => replaceRows(events, result.events);
+    }
+    case "tools": {
+      const result = await getTools(id, signal);
+      return () => replaceRows(tools, result.tools);
+    }
+  }
+}
+
+async function refreshTab(id: string, sessionSignal: AbortSignal, check: boolean) {
+  const request = new AbortController();
+  let cancelled = false;
+  const timeout = setTimeout(() => request.abort(new Error("Session update timed out")), REFRESH_TIMEOUT_MS);
+  const cancel = () => {
+    cancelled = true;
+    clearTimeout(timeout);
+    request.abort();
+  };
+  const { signal } = request;
+  sessionSignal.addEventListener("abort", cancel, { once: true });
+  if (check) cancelPoll = cancel;
+
+  let which = tab.value;
+  try {
+    const latest = check || !observedMeta ? await getHistory(id, signal) : observedMeta;
+    signal.throwIfAborted();
+    observedMeta = latest;
+    which = tab.value;
+    const key = dataKey(which);
+    const cached = versions.has(key);
+    const stale = !cached || versions.get(key) !== latest.updated_at;
+    const apply = stale ? await readTab(key, id, signal) : undefined;
+    signal.throwIfAborted();
+
+    const visibleTab = tab.value;
+    const visibleUpdate = apply && cached && key === dataKey(visibleTab);
+    const previousDiffs = visibleUpdate && visibleTab === "diff" ? diffs.value : undefined;
+    const restoreScroll = visibleUpdate ? captureScroll() : undefined;
+    if (!meta.value || meta.value.updated_at !== latest.updated_at) meta.value = latest;
+    const changed = apply?.();
+    versions.set(key, latest.updated_at);
+    if (check || stale) refreshFailed.value = false;
+    if (key === dataKey(tab.value)) {
+      error.value = "";
+      loading.value = false;
+    }
+    if (changed && restoreScroll && (!previousDiffs || !sameRows(previousDiffs, diffs.value))) {
+      await nextTick();
+      if (!signal.aborted && tab.value === visibleTab) restoreScroll();
+    }
+  } catch (cause) {
+    if (cancelled) return;
+    refreshFailed.value = true;
+    const key = dataKey(which);
+    if (key === dataKey(tab.value)) {
+      if (!versions.has(key)) error.value = cause instanceof Error ? cause.message : "Failed to load session data";
+      loading.value = false;
+    }
+  } finally {
+    clearTimeout(timeout);
+    sessionSignal.removeEventListener("abort", cancel);
+    if (cancelPoll === cancel) cancelPoll = undefined;
+  }
+}
+
+function queueUpdate(check = false) {
+  if (check) checkPending = true;
+  else tabPending = true;
+  return update ??= drainUpdates(sessionId.value, sessionRequests.signal);
+}
+
+async function drainUpdates(id: string, signal: AbortSignal) {
+  try {
+    while (!signal.aborted && (checkPending || tabPending)) {
+      const check = checkPending && !document.hidden;
+      const load = tabPending;
+      checkPending = tabPending = false;
+      if (check || load) await refreshTab(id, signal, check);
+    }
+  } finally {
+    if (!signal.aborted) update = undefined;
+  }
+}
+
+function schedulePoll() {
+  clearInterval(pollTimer);
+  if (!document.hidden) {
+    pollTimer = setInterval(() => {
+      if (!document.hidden && !update) void queueUpdate(true);
+    }, 2000);
+  }
+}
+
+function onVisibilityChange() {
+  schedulePoll();
+  if (document.hidden) cancelPoll?.();
+  else void queueUpdate(true);
 }
 
 async function loadEvidence(evidenceId: string) {
+  const { signal } = sessionRequests;
   activityError.value = "";
   try {
-    selectedEvidence.value = await getInsightEvidence(evidenceId);
+    const evidence = await getInsightEvidence(evidenceId, signal);
+    if (!signal.aborted) selectedEvidence.value = evidence;
   } catch (cause) {
-    activityError.value = cause instanceof Error ? cause.message : "Failed to load evidence";
+    if (!signal.aborted) activityError.value = cause instanceof Error ? cause.message : "Failed to load evidence";
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener("keydown", onBoundaryKey);
+  window.addEventListener("scroll", onPageScroll, { passive: true });
+  document.addEventListener("visibilitychange", onVisibilityChange);
   loadSessionRenderer();
-  await loadMeta();
-  await loadTab("conversation");
+  loading.value = true;
+  void queueUpdate();
+  schedulePoll();
 });
 
 onBeforeUnmount(() => {
   unmounted = true;
+  sessionRequests.abort();
+  clearInterval(pollTimer);
+  clearTimeout(searchTimer);
+  clearTimeout(noteTimer);
   rendererRequest += 1;
   sessionRenderer.value?.clearCache();
   sessionRenderer.value = null;
   window.removeEventListener("keydown", onBoundaryKey);
+  window.removeEventListener("scroll", onPageScroll);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
-async function loadMeta() {
-  try {
-    meta.value = await getHistory(sessionId.value);
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "Session not found";
-  }
-}
+watch([tab, tabBody, visibleMessages, loading, error, highlightTerm, sessionRenderer], enhanceConversationDiagrams, { flush: "post" });
 
-// Reload when navigating between two history sessions (component is reused).
-watch(sessionId, async () => {
+watch(sessionId, () => {
+  sessionRequests.abort();
+  sessionRequests = new AbortController();
+  update = undefined;
+  checkPending = tabPending = false;
+  clearTimeout(searchTimer);
+  clearTimeout(noteTimer);
   sessionRenderer.value?.clearCache();
-  meta.value = null;
+  observedMeta = meta.value = null;
   messages.value = [];
   events.value = [];
   tools.value = [];
   activitySpans.value = [];
   selectedEvidence.value = null;
   activityError.value = "";
-  loaded.clear();
+  versions.clear();
   tab.value = "conversation";
+  loading.value = true;
+  error.value = "";
+  refreshFailed.value = false;
+  hasNewContent.value = false;
+  followDiagramGrowth = false;
   query.value = "";
+  searching.value = false;
+  searchError.value = "";
+  searchNote.value = "";
   matches.value = [];
   highlightTerm.value = "";
+  exporting.value = "";
+  exportNote.value = "";
   onlyUnknown.value = false;
   messageFilter.value = "focused";
-  await loadMeta();
-  await loadTab("conversation");
+  void queueUpdate();
+  schedulePoll();
 });
 </script>
 
@@ -922,6 +1198,32 @@ watch(sessionId, async () => {
   border-color: var(--accent);
   color: var(--fg);
 }
+.live-controls {
+  position: fixed;
+  right: 66px;
+  bottom: 22px;
+  z-index: 20;
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+}
+.live-status,
+.live-jump {
+  padding: 7px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg-muted);
+  font-size: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .28);
+}
+.live-jump {
+  color: var(--accent);
+  cursor: pointer;
+}
+.live-jump:hover {
+  border-color: var(--accent);
+}
 .evidence-panel {
   margin-top: 20px;
   padding-top: 16px;
@@ -1115,6 +1417,10 @@ mark {
   }
   .scroll-controls {
     right: 14px;
+    bottom: 14px;
+  }
+  .live-controls {
+    right: 58px;
     bottom: 14px;
   }
 }
