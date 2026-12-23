@@ -86,7 +86,7 @@ func NewServer(cfg config.Config, store *storage.Store, idx *indexer.Indexer, we
 
 	mux.HandleFunc("/", s.handleWebOrNotFound)
 
-	s.handler = s.withRequestID(s.withAccessGuard(mux))
+	s.handler = s.withRequestID(s.withAccessGuard(withGzip(mux)))
 	return s
 }
 
