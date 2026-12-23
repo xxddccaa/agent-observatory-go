@@ -5,19 +5,23 @@ REPO="${AGENT_OBS_REPO:-xxddccaa/agent-observatory-go}"
 INSTALL_DIR="${AGENT_OBS_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${AGENT_OBS_VERSION:-}"
 BASE_URL="${AGENT_OBS_BASE_URL:-}"
+ALL_USERS="${AGENT_OBS_ALL_USERS:-0}"
+PORT="${AGENT_OBS_PORT:-}"
 DRY_RUN=0
 APP_NAME="agent-observatory"
 
 usage() {
   cat <<EOF
-Install ${APP_NAME} from GitHub Releases with SHA-256 verification.
+Install or upgrade ${APP_NAME} from GitHub Releases with SHA-256 verification.
 
 Usage:
-  install.sh [--version vX.Y.Z] [--install-dir DIR] [--dry-run]
+  install.sh [--version vX.Y.Z] [--install-dir DIR] [--all-users] [--port PORT] [--dry-run]
 
 Environment variables:
   AGENT_OBS_VERSION      Version tag to install (defaults to latest release)
   AGENT_OBS_INSTALL_DIR  Destination bin directory (default: \$HOME/.local/bin)
+  AGENT_OBS_ALL_USERS    Set to 1 to start/restart Linux root --all-users mode
+  AGENT_OBS_PORT         Exact HTTP port (0..65535) when starting/restarting daemon
   AGENT_OBS_REPO         GitHub owner/repo (default: xxddccaa/agent-observatory-go)
   AGENT_OBS_BASE_URL     Override archive base URL (e.g. local file:// or mirror)
 EOF
@@ -35,6 +39,15 @@ while [ $# -gt 0 ]; do
       INSTALL_DIR="$2"
       shift 2
       ;;
+    --all-users)
+      ALL_USERS=1
+      shift
+      ;;
+    --port)
+      [ $# -ge 2 ] || { echo "missing value for --port" >&2; exit 2; }
+      PORT="$2"
+      shift 2
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -50,6 +63,29 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+case "$ALL_USERS" in
+  0|1|'')
+    ALL_USERS="${ALL_USERS:-0}"
+    ;;
+  *)
+    echo "AGENT_OBS_ALL_USERS must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
+
+if [ -n "$PORT" ]; then
+  case "$PORT" in
+    *[!0-9]*)
+      echo "invalid --port value: ${PORT} (expected integer 0..65535)" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$PORT" -gt 65535 ]; then
+    echo "invalid --port value: ${PORT} (expected integer 0..65535)" >&2
+    exit 2
+  fi
+fi
 
 detect_os() {
   case "$(uname -s)" in
@@ -125,6 +161,13 @@ resolve_latest_version() {
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 
+if [ "$ALL_USERS" -eq 1 ]; then
+  if [ "$OS" != "linux" ] || [ "$(id -u)" -ne 0 ]; then
+    echo "--all-users requires Linux running as root (effective UID 0)" >&2
+    exit 2
+  fi
+fi
+
 if [ -z "$VERSION" ]; then
   if [ -n "$BASE_URL" ]; then
     echo "AGENT_OBS_VERSION / --version is required when AGENT_OBS_BASE_URL is set" >&2
@@ -148,6 +191,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "dry-run: archive=${ARCHIVE_URL}"
   echo "dry-run: checksums=${CHECKSUMS_URL}"
   echo "dry-run: install_path=${INSTALL_DIR}/${APP_NAME}"
+  echo "dry-run: all_users=${ALL_USERS} port=${PORT:-preserve}"
   exit 0
 fi
 
@@ -176,12 +220,30 @@ if [ ! -f "${TMP_DIR}/${APP_NAME}" ]; then
   exit 1
 fi
 
+parse_status_port() {
+  awk '/^port:[[:space:]]*[0-9]+$/ { print $2; exit }'
+}
+
 DEST_BIN="${INSTALL_DIR}/${APP_NAME}"
-WAS_RUNNING=0
-if [ -x "$DEST_BIN" ] && "$DEST_BIN" status >/dev/null 2>&1; then
-  WAS_RUNNING=1
-  # Stop the active daemon before swapping binaries so subsequent `aobs` calls do not reuse the stale version.
-  "$DEST_BIN" stop >/dev/null 2>&1 || true
+WAS_RUNNING_PERSONAL=0
+OLD_PERSONAL_PORT=""
+WAS_RUNNING_ALL_USERS=0
+OLD_ALL_USERS_PORT=""
+
+if [ -x "$DEST_BIN" ]; then
+  if PERSONAL_STATUS="$("$DEST_BIN" status 2>/dev/null)"; then
+    WAS_RUNNING_PERSONAL=1
+    OLD_PERSONAL_PORT="$(printf '%s\n' "$PERSONAL_STATUS" | parse_status_port)"
+    # Stop active daemons before swapping binaries so subsequent `aobs` calls do not reuse the stale version.
+    "$DEST_BIN" stop >/dev/null 2>&1 || true
+  fi
+  if [ "$OS" = "linux" ] && [ "$(id -u)" -eq 0 ]; then
+    if ALL_USERS_STATUS="$("$DEST_BIN" status --all-users 2>/dev/null)"; then
+      WAS_RUNNING_ALL_USERS=1
+      OLD_ALL_USERS_PORT="$(printf '%s\n' "$ALL_USERS_STATUS" | parse_status_port)"
+      "$DEST_BIN" stop --all-users >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -195,11 +257,42 @@ ln -sf "${APP_NAME}" "${INSTALL_DIR}/aobs"
 INSTALLED_VERSION="$("$DEST_BIN" --version 2>/dev/null || true)"
 echo "Installed ${INSTALLED_VERSION:-${APP_NAME}} to ${DEST_BIN} (short alias: ${INSTALL_DIR}/aobs)"
 
-if [ "$WAS_RUNNING" -eq 1 ]; then
-  if "$DEST_BIN" --no-open >/dev/null 2>&1; then
-    echo "Restarted running ${APP_NAME} daemon in background."
+if [ "$ALL_USERS" -eq 1 ] || [ "$WAS_RUNNING_ALL_USERS" -eq 1 ]; then
+  START_PORT="${PORT:-$OLD_ALL_USERS_PORT}"
+  if [ -n "$START_PORT" ] && [ "$START_PORT" -gt 0 ]; then
+    if "$DEST_BIN" --all-users --port "$START_PORT" --no-open >/dev/null 2>&1; then
+      echo "Started ${APP_NAME} --all-users daemon on port ${START_PORT}."
+    else
+      echo "Failed to restart --all-users daemon; run 'aobs --all-users --port ${START_PORT} --no-open'." >&2
+    fi
   else
-    echo "Stopped previous daemon; run 'aobs' to start the updated version." >&2
+    if "$DEST_BIN" --all-users --no-open >/dev/null 2>&1; then
+      echo "Started ${APP_NAME} --all-users daemon in background."
+    else
+      echo "Failed to restart --all-users daemon; run 'aobs --all-users --no-open'." >&2
+    fi
+  fi
+fi
+
+if [ "$WAS_RUNNING_PERSONAL" -eq 1 ]; then
+  if [ "$ALL_USERS" -eq 0 ] && [ -n "${PORT:-}" ]; then
+    if "$DEST_BIN" --port "$PORT" --no-open >/dev/null 2>&1; then
+      echo "Restarted running ${APP_NAME} daemon on port ${PORT}."
+    else
+      echo "Stopped previous daemon; run 'aobs --port ${PORT} --no-open' to start the updated version." >&2
+    fi
+  elif [ "$ALL_USERS" -eq 0 ] && [ -n "$OLD_PERSONAL_PORT" ] && [ "$OLD_PERSONAL_PORT" -gt 0 ] && [ "$WAS_RUNNING_ALL_USERS" -eq 0 ]; then
+    if "$DEST_BIN" --port "$OLD_PERSONAL_PORT" --no-open >/dev/null 2>&1; then
+      echo "Restarted running ${APP_NAME} daemon on port ${OLD_PERSONAL_PORT}."
+    else
+      echo "Stopped previous daemon; run 'aobs --port ${OLD_PERSONAL_PORT} --no-open' to start the updated version." >&2
+    fi
+  else
+    if "$DEST_BIN" --no-open >/dev/null 2>&1; then
+      echo "Restarted running ${APP_NAME} daemon in background."
+    else
+      echo "Stopped previous daemon; run 'aobs' to start the updated version." >&2
+    fi
   fi
 fi
 
