@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agent-observatory/agent-observatory-go/internal/config"
@@ -32,12 +34,13 @@ type ctxKey string
 const requestIDKey ctxKey = "request_id"
 
 type Server struct {
-	cfg       config.Config
-	store     *storage.Store
-	indexer   *indexer.Indexer
-	webFS     fs.FS
-	startedAt string
-	handler   http.Handler
+	cfg        config.Config
+	store      *storage.Store
+	indexer    *indexer.Indexer
+	webFS      fs.FS
+	assetETags sync.Map
+	startedAt  string
+	handler    http.Handler
 }
 
 func NewServer(cfg config.Config, store *storage.Store, idx *indexer.Indexer, webFS fs.FS) *Server {
@@ -202,6 +205,20 @@ func (s *Server) handleWebOrNotFound(w http.ResponseWriter, r *http.Request) {
 	s.serveEmbeddedFile(w, r, "index.html")
 }
 
+func (s *Server) embeddedETag(name string) string {
+	if cached, ok := s.assetETags.Load(name); ok {
+		return cached.(string)
+	}
+	data, err := fs.ReadFile(s.webFS, name)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	actual, _ := s.assetETags.LoadOrStore(name, etag)
+	return actual.(string)
+}
+
 func (s *Server) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string) {
 	file, err := s.webFS.Open(name)
 	if err != nil {
@@ -214,6 +231,15 @@ func (s *Server) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name 
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "Failed to inspect asset", true)
 		return
+	}
+	// Vite emits content-hashed bundles under assets/; entry HTML revalidates via ETag.
+	if strings.HasPrefix(name, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	if etag := s.embeddedETag(name); etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	rs, ok := file.(io.ReadSeeker)
 	if !ok {

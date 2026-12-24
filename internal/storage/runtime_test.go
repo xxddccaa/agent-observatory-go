@@ -107,7 +107,7 @@ func TestDefaultAllUsersSnapshotsLiveWALWithoutChangingSource(t *testing.T) {
 	if err := migrated.Reader().QueryRowContext(ctx, `SELECT last_indexed_offset, cursor_json FROM index_checkpoints WHERE id='old-checkpoint'`).Scan(&offset, &cursor); err != nil || offset != 321 || cursor != `{"line":7}` {
 		t.Fatalf("checkpoint changed: offset=%d cursor=%s err=%v", offset, cursor, err)
 	}
-	if err := migrated.Reader().QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&versions); err != nil || versions != 4 {
+	if err := migrated.Reader().QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&versions); err != nil || versions != 5 {
 		t.Fatalf("legacy schema migration count=%d err=%v", versions, err)
 	}
 	var compressed []byte

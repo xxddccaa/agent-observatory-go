@@ -114,9 +114,10 @@ describe("listHistory", () => {
       q: "agent work",
       agent: "claude",
       isOngoing: false,
+      since: "2026-12-20T00:00:00.000Z",
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
-      "/api/sessions?limit=50&cursor=next%2Fpage&q=agent+work&agent=claude&is_ongoing=false"
+      "/api/sessions?limit=50&cursor=next%2Fpage&q=agent+work&agent=claude&is_ongoing=false&since=2026-12-20T00%3A00%3A00.000Z"
     );
   });
 });

@@ -216,6 +216,171 @@ describe("history workspace navigation", () => {
     expect(header.getAttribute("aria-expanded")).toBe("false");
     mounted.app.unmount();
   });
+
+  it("keeps rendered rows intact while loading the next page and supports expand all, ongoing, and time range filters", async () => {
+    let resolvePage2!: (value: unknown) => void;
+    historyApi.listHistory
+      .mockResolvedValueOnce({
+        sessions: [
+          {
+            id: "session-1",
+            agent: "codex",
+            thread_id: "thread-1",
+            rollout_path: "/tmp/rollout.jsonl",
+            cwd: "/workspace/demo",
+            workspace_id: "ws-1",
+            ai_title: "First page session",
+            model: "gpt-5",
+            turn_count: 1,
+            total_tokens: 100,
+            is_ongoing: true,
+            index_status: "indexed",
+            updated_at: "2026-12-24T00:00:00Z",
+          },
+        ],
+        next_cursor: "cursor-page-2",
+      })
+      .mockReturnValueOnce(new Promise((resolve) => { resolvePage2 = resolve; }));
+
+    const mounted = await mountAt(History, "/history");
+    const expandAll = [...mounted.root.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "Expand all")!;
+    expandAll.click();
+    await flush();
+    expect(mounted.root.querySelector(".group-header")?.getAttribute("aria-expanded")).toBe("true");
+    expect(mounted.root.querySelectorAll(".row")).toHaveLength(1);
+
+    const loadMore = mounted.root.querySelector<HTMLButtonElement>(".load-more")!;
+    loadMore.click();
+    await flush();
+    expect(mounted.root.querySelectorAll(".row")).toHaveLength(1);
+    expect(loadMore.disabled).toBe(true);
+    expect(loadMore.textContent?.trim()).toBe("Loading…");
+
+    resolvePage2({
+      sessions: [
+        {
+          id: "session-2",
+          agent: "claude",
+          thread_id: "thread-2",
+          rollout_path: "/tmp/rollout-2.jsonl",
+          cwd: "/workspace/demo",
+          workspace_id: "ws-1",
+          ai_title: "Second page session",
+          model: "claude-sonnet",
+          turn_count: 2,
+          total_tokens: 200,
+          is_ongoing: false,
+          index_status: "indexed",
+          updated_at: "2026-12-23T00:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    });
+    await flush();
+    expect(mounted.root.querySelectorAll(".row")).toHaveLength(2);
+
+    const collapseAll = [...mounted.root.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "Collapse all")!;
+    collapseAll.click();
+    await flush();
+    expect(mounted.root.querySelector(".group-header")?.getAttribute("aria-expanded")).toBe("false");
+
+    historyApi.listHistory.mockResolvedValue({
+      sessions: [
+        {
+          id: "session-1",
+          agent: "codex",
+          thread_id: "thread-1",
+          rollout_path: "/tmp/rollout.jsonl",
+          cwd: "/workspace/demo",
+          workspace_id: "ws-1",
+          ai_title: "First page session",
+          model: "gpt-5",
+          turn_count: 1,
+          total_tokens: 100,
+          is_ongoing: true,
+          index_status: "indexed",
+          updated_at: "2026-12-24T00:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    });
+
+    const searchInput = mounted.root.querySelector<HTMLInputElement>('input[aria-label="Search sessions"]')!;
+    const callsBeforeSearch = historyApi.listHistory.mock.calls.length;
+    searchInput.value = "First";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    // Native `search` event fired right after Enter must not double-fetch.
+    searchInput.dispatchEvent(new Event("search", { bubbles: true }));
+    await flush();
+    expect(historyApi.listHistory.mock.calls.length).toBe(callsBeforeSearch + 1);
+    expect(mounted.root.querySelector(".group-header")?.getAttribute("aria-expanded")).toBe("true");
+
+    // Clearing the search box via native `search` event triggers a fresh load.
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    searchInput.dispatchEvent(new Event("search", { bubbles: true }));
+    await flush();
+    expect(historyApi.listHistory.mock.calls.length).toBe(callsBeforeSearch + 2);
+
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-24T12:00:00.000Z"));
+    historyApi.listHistory.mockResolvedValueOnce({
+      sessions: [
+        {
+          id: "session-1",
+          agent: "codex",
+          thread_id: "thread-1",
+          rollout_path: "/tmp/rollout.jsonl",
+          cwd: "/workspace/demo",
+          workspace_id: "ws-1",
+          ai_title: "First page session",
+          model: "gpt-5",
+          turn_count: 1,
+          total_tokens: 100,
+          is_ongoing: true,
+          index_status: "indexed",
+          updated_at: "2026-12-24T00:00:00Z",
+        },
+      ],
+      next_cursor: "range-cursor-2",
+    }).mockResolvedValueOnce({ sessions: [], next_cursor: null });
+
+    const rangeSelect = mounted.root.querySelector<HTMLSelectElement>('select[aria-label="Filter sessions by time range"]')!;
+    rangeSelect.value = "7d";
+    rangeSelect.dispatchEvent(new Event("change"));
+    await flush();
+    const expectedSince = new Date(Date.parse("2026-12-24T12:00:00.000Z") - 7 * 86_400_000).toISOString();
+    expect(historyApi.listHistory).toHaveBeenLastCalledWith(expect.objectContaining({
+      since: expectedSince,
+      cursor: null,
+    }));
+    expect(mounted.router.currentRoute.value.query.range).toBe("7d");
+
+    // Advancing clock before Load more must reuse the snapshotted since cutoff.
+    nowSpy.mockReturnValue(Date.parse("2026-12-24T12:05:00.000Z"));
+    mounted.root.querySelector<HTMLButtonElement>(".load-more")!.click();
+    await flush();
+    expect(historyApi.listHistory).toHaveBeenLastCalledWith(expect.objectContaining({
+      since: expectedSince,
+      cursor: "range-cursor-2",
+    }));
+    nowSpy.mockRestore();
+
+    const ongoingCheckbox = [...mounted.root.querySelectorAll<HTMLLabelElement>(".subagent-filter")]
+      .find((label) => label.textContent?.includes("Ongoing only"))!
+      .querySelector<HTMLInputElement>("input")!;
+    ongoingCheckbox.checked = true;
+    ongoingCheckbox.dispatchEvent(new Event("change"));
+    await flush();
+    expect(historyApi.listHistory).toHaveBeenLastCalledWith(expect.objectContaining({
+      isOngoing: true,
+    }));
+    expect(mounted.router.currentRoute.value.query.ongoing).toBe("true");
+
+    mounted.app.unmount();
+  });
 });
 
 describe("multi-agent filters and labels", () => {

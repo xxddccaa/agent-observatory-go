@@ -732,5 +732,128 @@ func TestSubagentAllowsNativeParentThreadIDWithoutFKFailure(t *testing.T) {
 	}
 }
 
+func TestListSessionsUsesSortExpressionIndexAndSinceFilter(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	tsOld := model.FormatUTC(base.Add(-48 * time.Hour))
+	tsMid := model.FormatUTC(base.Add(-6 * time.Hour))
+	tsNew := model.FormatUTC(base.Add(-2 * time.Hour))
+	uid := int64(501)
+	if err := store.WithWriterTx(ctx, func(tx *sql.Tx) error {
+		for _, sess := range []model.AgentSession{
+			{
+				ID:             "sess-old",
+				Agent:          "codex",
+				SourceKind:     "codex_jsonl",
+				SourceIdentity: "sha256:old",
+				ThreadID:       "thr-old",
+				SourceUID:      &uid,
+				LastActivityAt: &tsOld,
+				ParserVersion:  "1",
+				IndexStatus:    "indexed",
+				CreatedAt:      tsOld,
+				UpdatedAt:      tsOld,
+			},
+			{
+				ID:             "sess-mid",
+				Agent:          "codex",
+				SourceKind:     "codex_jsonl",
+				SourceIdentity: "sha256:mid",
+				ThreadID:       "thr-mid",
+				SourceUID:      &uid,
+				LastActivityAt: &tsMid,
+				ParserVersion:  "1",
+				IndexStatus:    "indexed",
+				CreatedAt:      tsMid,
+				UpdatedAt:      tsMid,
+			},
+			{
+				ID:             "sess-new",
+				Agent:          "claude",
+				SourceKind:     "claude_jsonl",
+				SourceIdentity: "sha256:new",
+				ThreadID:       "thr-new",
+				SourceUID:      &uid,
+				LastActivityAt: &tsNew,
+				ParserVersion:  "1",
+				IndexStatus:    "indexed",
+				CreatedAt:      tsNew,
+				UpdatedAt:      tsNew,
+			},
+		} {
+			if err := store.UpsertSessionTx(ctx, tx, sess); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	// Timezone-offset RFC3339 since combined with cursor pagination must normalize to UTC cleanly.
+	sinceOffset := base.Add(-24 * time.Hour).In(time.FixedZone("UTC+8", 8*3600)).Format(time.RFC3339)
+	page1, err := store.ListSessions(ctx, model.SessionListFilter{Since: &sinceOffset, Limit: 1})
+	if err != nil {
+		t.Fatalf("ListSessions(Since, page1) error = %v", err)
+	}
+	if len(page1.Sessions) != 1 || page1.Sessions[0].ID != "sess-new" || page1.NextCursor == nil {
+		t.Fatalf("ListSessions(Since, page1) = %+v, want sess-new with cursor", page1)
+	}
+	page2, err := store.ListSessions(ctx, model.SessionListFilter{Since: &sinceOffset, Limit: 1, Cursor: *page1.NextCursor})
+	if err != nil {
+		t.Fatalf("ListSessions(Since, page2) error = %v", err)
+	}
+	if len(page2.Sessions) != 1 || page2.Sessions[0].ID != "sess-mid" || page2.NextCursor != nil {
+		t.Fatalf("ListSessions(Since, page2) = %+v, want sess-mid with no next cursor", page2)
+	}
+
+	badSince := "not-a-timestamp"
+	if _, err := store.ListSessions(ctx, model.SessionListFilter{Since: &badSince}); !errors.Is(err, ErrInvalidFilter) {
+		t.Fatalf("ListSessions(badSince) err = %v, want ErrInvalidFilter", err)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses the activity expression index without a temp B-tree sort.
+	assertNoTempSort := func(name, query string, args ...any) {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("%s explain error = %v", name, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("%s scan explain: %v", name, err)
+			}
+			details = append(details, detail)
+		}
+		plan := strings.Join(details, " | ")
+		if strings.Contains(strings.ToUpper(plan), "USE TEMP B-TREE FOR ORDER BY") {
+			t.Fatalf("%s fell back to temp B-tree sort: %s", name, plan)
+		}
+		if !strings.Contains(plan, "idx_agent_sessions_") {
+			t.Fatalf("%s did not use sort expression index: %s", name, plan)
+		}
+	}
+
+	assertNoTempSort(
+		"global list",
+		`SELECT s.id FROM agent_sessions s WHERE s.is_subagent = 0 ORDER BY `+sessionActivityExpr+` DESC, s.id DESC LIMIT 100`,
+	)
+	assertNoTempSort(
+		"user filtered list",
+		`SELECT s.id FROM agent_sessions s WHERE s.source_uid = ? AND s.is_subagent = 0 ORDER BY `+sessionActivityExpr+` DESC, s.id DESC LIMIT 100`,
+		uid,
+	)
+}
+
 func strPtr(v string) *string { return &v }
 func intPtr(v int) *int       { return &v }

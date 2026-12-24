@@ -309,6 +309,7 @@ type SessionListFilter struct {
 	WorkspaceID      string
 	IsOngoing        *bool
 	IncludeSubagents bool
+	Since            *string
 }
 
 // SessionListResult holds one page of sessions and the next opaque cursor.

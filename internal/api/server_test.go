@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -224,4 +226,217 @@ func TestV1EndpointsWithIndexedDataAndSecretRedaction(t *testing.T) {
 	_ = getJSON("/api/sessions/does-not-exist", http.StatusNotFound)
 	_ = getJSON("/api/sessions/"+sessID+"/export?format=xml", http.StatusBadRequest)
 	_ = getJSON("/api/projects/does-not-exist", http.StatusNotFound)
+
+	// Verify since filter accepts valid RFC3339 timestamps and rejects malformed ones.
+	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	var sincePast model.SessionListResult
+	if err := json.Unmarshal(getJSON("/api/sessions?since="+past, http.StatusOK), &sincePast); err != nil || len(sincePast.Sessions) != 1 {
+		t.Fatalf("GET /api/sessions?since=past unexpected: %+v err=%v", sincePast, err)
+	}
+	var sinceFuture model.SessionListResult
+	if err := json.Unmarshal(getJSON("/api/sessions?since="+future, http.StatusOK), &sinceFuture); err != nil || len(sinceFuture.Sessions) != 0 {
+		t.Fatalf("GET /api/sessions?since=future unexpected: %+v err=%v", sinceFuture, err)
+	}
+	_ = getJSON("/api/sessions?since=not-a-date", http.StatusBadRequest)
+	_ = getJSON("/api/sessions?since="+past+"&since="+future, http.StatusBadRequest)
+}
+
+func TestEmbeddedStaticAssetCachingAndETag304(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Entry HTML should revalidate with no-cache + ETag and honor If-None-Match.
+	indexReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125/", nil)
+	indexRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(indexRec, indexReq)
+	if indexRec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", indexRec.Code)
+	}
+	if got := indexRec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("GET / Cache-Control = %q, want no-cache", got)
+	}
+	indexETag := indexRec.Header().Get("ETag")
+	if indexETag == "" {
+		t.Fatal("GET / missing ETag header")
+	}
+
+	indexReval := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125/", nil)
+	indexReval.Header.Set("If-None-Match", indexETag)
+	indexRevalRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(indexRevalRec, indexReval)
+	if indexRevalRec.Code != http.StatusNotModified || indexRevalRec.Body.Len() != 0 {
+		t.Fatalf("GET / conditional status=%d bodyLen=%d, want 304 empty", indexRevalRec.Code, indexRevalRec.Body.Len())
+	}
+
+	// Hashed JS bundle under /assets/ should be immutable and return 304 even when gzip weakened the ETag.
+	webFS, err := webui.FS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fs.ReadDir(webFS, "assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assetPath string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".js") {
+			if info, err := entry.Info(); err == nil && info.Size() >= minGzipLength {
+				assetPath = "/assets/" + entry.Name()
+				break
+			}
+		}
+	}
+	if assetPath == "" {
+		t.Fatal("no large embedded JS asset found")
+	}
+
+	assetReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125"+assetPath, nil)
+	assetReq.Header.Set("Accept-Encoding", "gzip")
+	assetRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(assetRec, assetReq)
+	if assetRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", assetPath, assetRec.Code)
+	}
+	if got := assetRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET %s Cache-Control = %q, want immutable", assetPath, got)
+	}
+	if got := assetRec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("GET %s Content-Encoding = %q, want gzip", assetPath, got)
+	}
+	assetETag := assetRec.Header().Get("ETag")
+	if !strings.HasPrefix(assetETag, "W/") {
+		t.Fatalf("GET %s gzipped ETag = %q, want weak ETag", assetPath, assetETag)
+	}
+
+	assetReval := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125"+assetPath, nil)
+	assetReval.Header.Set("Accept-Encoding", "gzip")
+	assetReval.Header.Set("If-None-Match", assetETag)
+	assetRevalRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(assetRevalRec, assetReval)
+	if assetRevalRec.Code != http.StatusNotModified || assetRevalRec.Body.Len() != 0 {
+		t.Fatalf("GET %s conditional status=%d bodyLen=%d, want 304 empty", assetPath, assetRevalRec.Code, assetRevalRec.Body.Len())
+	}
+}
+
+func TestTranscriptRenderingHandlesEmptyAgentAndRole(t *testing.T) {
+	sess := model.SessionDetail{
+		ID:       "s-empty",
+		ThreadID: "thr-empty",
+		Agent:    "",
+	}
+	msg := model.Message{
+		ID:      "m1",
+		Role:    "",
+		Channel: "final",
+		Text:    "hello sk-1234567890abcdefghijklmnop",
+	}
+	items := []transcriptItem{{msg: &msg}}
+
+	textOut := renderTranscriptText(sess, items)
+	if !strings.Contains(textOut, "Agent session thr-empty") || !strings.Contains(textOut, "MESSAGE:") {
+		t.Fatalf("unexpected text export: %s", textOut)
+	}
+	if strings.Contains(textOut, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("secret leaked in text export: %s", textOut)
+	}
+
+	mdOut := renderTranscriptMarkdown(sess, items)
+	if !strings.Contains(mdOut, "# Agent session `thr-empty`") || !strings.Contains(mdOut, "## Message") {
+		t.Fatalf("unexpected markdown export: %s", mdOut)
+	}
+	if strings.Contains(mdOut, "sk-1234567890abcdefghijklmnop") {
+		t.Fatalf("secret leaked in markdown export: %s", mdOut)
+	}
+
+	// Non-ASCII Agent and Role must capitalize by UTF-8 rune without splitting multi-byte sequences.
+	unicodeSess := model.SessionDetail{ID: "s-utf8", ThreadID: "thr-utf8", Agent: "élan"}
+	unicodeMsg := model.Message{ID: "m2", Role: "中文角色", Channel: "final", Text: "ok"}
+	unicodeText := renderTranscriptText(unicodeSess, []transcriptItem{{msg: &unicodeMsg}})
+	if !strings.Contains(unicodeText, "Élan session thr-utf8") || !strings.Contains(unicodeText, "中文角色:") {
+		t.Fatalf("unexpected unicode text export: %s", unicodeText)
+	}
+}
+
+func TestSessionMessagesRedactionDeduplication(t *testing.T) {
+	ctx := context.Background()
+	srv := newTestServer(t)
+
+	ts := model.FormatUTC(time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC))
+	sameSecret := "sk-11111111112222222222333333"
+	diffSecretMD := "sk-44444444445555555555666666"
+	diffSecretCopy := "sk-77777777778888888888999999"
+	sameText := "shared " + sameSecret
+	diffMD := "markdown " + diffSecretMD
+
+	if err := srv.store.WithWriterTx(ctx, func(tx *sql.Tx) error {
+		if err := srv.store.UpsertSessionTx(ctx, tx, model.AgentSession{
+			ID:             "sess-redact",
+			Agent:          "",
+			SourceKind:     "codex_jsonl",
+			SourceIdentity: "sha256:redact",
+			ThreadID:       "thr-redact",
+			ParserVersion:  "1",
+			IndexStatus:    "indexed",
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+		}); err != nil {
+			return err
+		}
+		return srv.store.ReplaceSessionProjectionTx(ctx, tx, "sess-redact", storage.SessionProjection{
+			Messages: []model.Message{
+				{
+					ID:           "m-same",
+					Role:         "assistant",
+					Channel:      "final",
+					Sequence:     0,
+					Text:         sameText,
+					MarkdownText: &sameText,
+					CopyText:     sameText,
+					IsVisible:    true,
+					CreatedAt:    ts,
+				},
+				{
+					ID:           "m-diff",
+					Role:         "assistant",
+					Channel:      "final",
+					Sequence:     1,
+					Text:         "plain " + sameSecret,
+					MarkdownText: &diffMD,
+					CopyText:     "copy " + diffSecretCopy,
+					IsVisible:    true,
+					CreatedAt:    ts,
+				},
+			},
+		})
+	}); err != nil {
+		t.Fatalf("seed redact session: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125/api/sessions/sess-redact/messages", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET messages status = %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, secret := range []string{sameSecret, diffSecretMD, diffSecretCopy} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("secret %s leaked in response: %s", secret, body)
+		}
+	}
+
+	// Empty agent export filename must fall back cleanly instead of leading hyphen.
+	expReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8125/api/sessions/sess-redact/export?format=text", nil)
+	expRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("GET export status = %d: %s", expRec.Code, expRec.Body.String())
+	}
+	var exported map[string]string
+	if err := json.Unmarshal(expRec.Body.Bytes(), &exported); err != nil {
+		t.Fatal(err)
+	}
+	if exported["filename"] != "agent-thr-redact.txt" {
+		t.Fatalf("export filename = %q, want agent-thr-redact.txt", exported["filename"])
+	}
 }

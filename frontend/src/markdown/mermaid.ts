@@ -147,19 +147,55 @@ export async function enhanceMermaidBlock(
   zoomControls.className = "mermaid-tools";
   zoomControls.setAttribute("role", "group");
   zoomControls.setAttribute("aria-label", "Diagram zoom");
-  const refreshViewport = attachMermaidViewport(canvas, image, zoomControls);
+  const viewport = attachMermaidViewport(canvas, image, zoomControls);
+  const refreshViewport = viewport.paint;
   const displayControls = document.createElement("div");
   displayControls.className = "mermaid-tools";
+  const copy = toolbarButton("Copy image");
+  copy.title = "Copy the current diagram view as an image";
+  copy.setAttribute("aria-label", copy.title);
+  const setCopyLabel = (label: string) => {
+    copy.textContent = label;
+    copy.setAttribute("aria-label", label === "Copy image" ? copy.title : label);
+  };
+  const copyError = document.createElement("p");
+  copyError.className = "mermaid-copy-error";
+  copyError.setAttribute("role", "status");
+  copyError.hidden = true;
+  copyError.textContent = "Could not copy the image. Check clipboard permissions and try again.";
+  let copyResetTimer: number | undefined;
+  copy.addEventListener("click", () => {
+    void (async () => {
+      copy.disabled = true;
+      setCopyLabel("Copying…");
+      copyError.hidden = true;
+      try {
+        await viewport.copy();
+        setCopyLabel("Copied");
+        window.clearTimeout(copyResetTimer);
+        copyResetTimer = window.setTimeout(() => {
+          setCopyLabel("Copy image");
+          copy.disabled = false;
+        }, 1800);
+      } catch {
+        setCopyLabel("Copy failed");
+        if (!canvas.hidden) copyError.hidden = false;
+        copy.disabled = false;
+      }
+    })();
+  });
   const toggle = toolbarButton("Source");
   toggle.addEventListener("click", () => updateLayout(() => {
     const showSource = source.hidden;
     source.hidden = !showSource;
     canvas.hidden = showSource;
+    copy.hidden = showSource;
     zoomControls.hidden = showSource;
-    if (!showSource) refreshViewport();
+    if (showSource) copyError.hidden = true;
+    else refreshViewport();
     toggle.textContent = showSource ? "Diagram" : "Source";
   }, false));
-  displayControls.append(toggle);
+  displayControls.append(copy, toggle);
   toolbar.append(zoomControls, displayControls);
   if (document.fullscreenEnabled && typeof block.requestFullscreen === "function") {
     const fullscreen = toolbarButton("Fullscreen");
@@ -179,5 +215,6 @@ export async function enhanceMermaidBlock(
   updateLayout(() => {
     source.hidden = true;
     block.prepend(toolbar, canvas);
+    block.append(copyError);
   }, true);
 }

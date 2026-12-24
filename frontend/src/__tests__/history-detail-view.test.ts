@@ -197,6 +197,7 @@ describe("live session detail", () => {
   afterEach(() => {
     mounted?.app.unmount();
     mounted = undefined;
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -210,10 +211,14 @@ describe("live session detail", () => {
     try {
       mounted = await mountDetail();
       const fallback = mounted.root.querySelector<HTMLPreElement>(".mermaid-source")!;
+      const copy = [...mounted.root.querySelectorAll<HTMLButtonElement>(".mermaid-toolbar button")]
+        .find((button) => button.textContent === "Copy image")!;
       expect(fallback.hidden).toBe(true);
+      expect(copy.hidden).toBe(false);
       expect(mounted.root.querySelector(".mermaid-canvas img")?.getAttribute("width")).toBe("1200");
       click("Source");
       expect(fallback.hidden).toBe(false);
+      expect(copy.hidden).toBe(true);
       expect(fallback.textContent).toContain("A->>B: controls");
       click("Diagram");
       expect(fallback.hidden).toBe(true);
@@ -222,6 +227,56 @@ describe("live session detail", () => {
     } finally {
       Reflect.deleteProperty(document, "fullscreenEnabled");
       Reflect.deleteProperty(HTMLElement.prototype, "requestFullscreen");
+    }
+  });
+
+  it("copies the diagram image and reports progress, success, failure and retry", async () => {
+    drawMermaidSvg.mockResolvedValue('<svg viewBox="0 0 1200 220"><title>Copy</title></svg>');
+    historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "diagram-copy", text: "```mermaid\nflowchart LR\nA-->B\n```" })] });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      setTransform: vi.fn(), fillRect: vi.fn(), drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => callback(new Blob(["png"], { type: "image/png" })));
+    vi.stubGlobal("ClipboardItem", class {
+      constructor(readonly types: Record<string, Blob>) {}
+    });
+    let finishCopy!: () => void;
+    const write = vi.fn().mockReturnValueOnce(new Promise<void>((resolve) => { finishCopy = resolve; })).mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
+    try {
+      mounted = await mountDetail();
+      const viewport = mounted.root.querySelector<HTMLElement>(".mermaid-canvas")!;
+      Object.defineProperty(viewport, "clientWidth", { value: 640 });
+      Object.defineProperties(viewport.querySelector("img")!, {
+        complete: { value: true }, naturalWidth: { value: 1200 },
+      });
+      const copy = [...mounted.root.querySelectorAll<HTMLButtonElement>(".mermaid-toolbar button")]
+        .find((button) => button.textContent === "Copy image")!;
+      const error = mounted.root.querySelector<HTMLParagraphElement>(".mermaid-copy-error")!;
+      click("Copy image");
+      await flush();
+      expect(copy.textContent).toBe("Copying…");
+      expect(copy.disabled).toBe(true);
+      finishCopy();
+      await flush();
+      expect(copy.textContent).toBe("Copied");
+      await vi.advanceTimersByTimeAsync(1800);
+      expect(copy.textContent).toBe("Copy image");
+      expect(copy.disabled).toBe(false);
+
+      click("Copy image");
+      await flush();
+      expect(copy.textContent).toBe("Copy failed");
+      expect(copy.disabled).toBe(false);
+      expect(error.hidden).toBe(false);
+      expect(error.textContent).toContain("clipboard permissions");
+      click("Copy failed");
+      await flush();
+      expect(copy.textContent).toBe("Copied");
+      expect(error.hidden).toBe(true);
+      expect(write).toHaveBeenCalledTimes(3);
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
     }
   });
 
@@ -601,6 +656,331 @@ describe("HistoryDetail Markdown rendering", () => {
     expect(reasoning.querySelector(".message-body strong")?.textContent).toBe("checked");
     expect(reasoning.querySelector(".message-body")?.classList.contains("reasoning-text")).toBe(true);
     expect(reasoning.querySelector("[data-session-rendered]")).not.toBeNull();
+    mounted.app.unmount();
+  });
+
+  it("shows readable session title, message metadata, code block copy bar, outline jump, and hidden-match filter switch", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    historyApi.getHistory.mockResolvedValue({
+      id: "session-1",
+      thread_id: "thread-abcdef1234567890",
+      display_title: "Fix gzip and image export",
+      rollout_path: "/tmp/rollout.jsonl",
+      cwd: "/workspace/demo",
+      model: "gpt-5",
+      turn_count: 2,
+      total_tokens: 42,
+      is_ongoing: false,
+      updated_at: "v1",
+    });
+    historyApi.getMessages.mockResolvedValue({
+      messages: [
+        message({
+          id: "u1",
+          role: "user",
+          sequence: 0,
+          text: "First prompt question",
+          markdown_text: "First prompt question",
+          copy_text: "First prompt question",
+        }),
+        message({
+          id: "r1",
+          role: "assistant",
+          channel: "reasoning",
+          sequence: 1,
+          text: "Hidden secret reasoning token",
+          markdown_text: "Hidden secret reasoning token",
+          copy_text: "Hidden secret reasoning token",
+        }),
+        message({
+          id: "a1",
+          role: "assistant",
+          sequence: 2,
+          text: "```go\npackage main\n```",
+          markdown_text: "```go\npackage main\n```",
+          copy_text: "```go\npackage main\n```",
+        }),
+      ],
+    });
+    historyApi.searchSession.mockResolvedValue({
+      query: "reasoning",
+      matches: [{ kind: "message", id: "r1", ref: "1", snippet: "Hidden secret reasoning token" }],
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    try {
+      const mounted = await mountDetail();
+      expect(mounted.root.querySelector("h1")?.textContent).toBe("Fix gzip and image export");
+      expect(document.title).toBe("Fix gzip and image export — Agent Observatory");
+      expect(mounted.root.querySelector(".hd-thread")?.textContent?.trim()).toBe("thread-abcdef1234567");
+      expect(mounted.root.querySelector("#msg-u1 .msg-seq")?.textContent).toBe("#1");
+      expect(mounted.root.querySelector("#msg-u1 .msg-time")?.textContent).not.toBe("");
+
+      // Code block gets language badge and copy button.
+      const codeBar = mounted.root.querySelector("#msg-a1 .code-block-bar")!;
+      expect(codeBar.querySelector(".code-block-lang")?.textContent).toBe("go");
+      codeBar.querySelector<HTMLButtonElement>(".code-copy-btn")!.click();
+      await flush();
+      expect(writeText).toHaveBeenCalledWith("package main\n");
+
+      // Outline lists user prompts and jumps on click.
+      const outlineBtn = [...mounted.root.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("Outline (1)"))!;
+      outlineBtn.click();
+      await flush();
+      expect(mounted.root.querySelector(".outline-item")?.textContent).toContain("First prompt question");
+      mounted.root.querySelector<HTMLButtonElement>(".outline-item")!.click();
+      await flush();
+      expect(scrollIntoView).toHaveBeenCalled();
+
+      // Search match for hidden reasoning message switches filter from Focused -> All and scrolls.
+      expect(mounted.root.querySelector("#msg-r1")).toBeNull();
+      const search = mounted.root.querySelector<HTMLInputElement>(".search-input")!;
+      search.value = "reasoning";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((resolve) => window.setTimeout(resolve, 280));
+      await flush();
+      mounted.root.querySelector<HTMLButtonElement>(".match")!.click();
+      await flush();
+      expect(mounted.root.querySelector("#msg-r1")).not.toBeNull();
+      expect(mounted.root.querySelector("#msg-r1")?.classList.contains("flash")).toBe(true);
+
+      mounted.app.unmount();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("supports single-message image copy with download fallback and multi-message Q&A selection export", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 880, 260));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      setTransform: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) =>
+      cb(new Blob(["png-data"], { type: "image/png" }))
+    );
+    class FakeImage {
+      decoding = "";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+    vi.stubGlobal("ClipboardItem", class {
+      constructor(readonly items: Record<string, Blob>) {}
+    });
+    const write = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("clipboard denied"));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
+    const createUrl = vi.fn().mockReturnValue("blob:saved-png");
+    const revokeUrl = vi.fn();
+    vi.stubGlobal("URL", { ...URL, createObjectURL: createUrl, revokeObjectURL: revokeUrl });
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+    try {
+      const mounted = await mountDetail();
+      // Single-message copy PNG succeeds.
+      mounted.root.querySelector<HTMLButtonElement>("#msg-user-1 .copy-image-btn")!.click();
+      await flush();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("Copied message #1 as PNG");
+
+      // Multi-message Share image mode with Select Q&A + fallback download when clipboard fails.
+      const shareBtn = [...mounted.root.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("Share image"))!;
+      shareBtn.click();
+      await flush();
+
+      mounted.root.querySelector<HTMLButtonElement>("#msg-user-1 .select-qa-btn")!.click();
+      await flush();
+      expect(mounted.root.querySelector(".image-bar__count")?.textContent).toBe("2 selected");
+
+      const copyPngBtn = [...mounted.root.querySelectorAll<HTMLButtonElement>(".image-bar button")]
+        .find((button) => button.textContent?.includes("Copy PNG"))!;
+      copyPngBtn.click();
+      await flush();
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(createUrl).toHaveBeenCalledOnce();
+      expect(anchorClick).toHaveBeenCalledOnce();
+      expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("downloaded");
+
+      mounted.app.unmount();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("keeps code-block-bars paired with each pre when a Mermaid message has multiple code blocks across Shiki upgrade", async () => {
+    drawMermaidSvg.mockResolvedValue('<svg viewBox="0 0 400 120"><title>Mixed</title></svg>');
+    const pendingRenderer = deferred<SessionMarkdownRenderer>();
+    sessionMarkdown.createSessionMarkdownRenderer.mockReturnValue(pendingRenderer.promise);
+    const mixedText = "```go\nvar x = 1\n```\n\n```\nplain text\n```\n\n```mermaid\nflowchart LR\nA-->B\n```";
+    historyApi.getMessages.mockResolvedValue({
+      messages: [message({ id: "mixed-1", text: mixedText, markdown_text: mixedText })],
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const mounted = await mountDetail();
+      expect(mounted.root.querySelectorAll("#msg-mixed-1 .code-block-bar")).toHaveLength(2);
+
+      pendingRenderer.resolve({
+        // Upgrade only the go block so Vue patches the first <pre> while reusing the plain <pre>.
+        render: (source, term) =>
+          renderMarkdown(source, term).replace(
+            '<pre><code class="language-go">',
+            '<pre data-language="go" class="shiki"><code class="language-go">'
+          ),
+        clearCache: vi.fn(),
+      });
+      await flush();
+
+      const bars = [...mounted.root.querySelectorAll<HTMLElement>("#msg-mixed-1 .code-block-bar")];
+      expect(bars).toHaveLength(2);
+      expect(bars.map((bar) => bar.querySelector(".code-block-lang")?.textContent)).toEqual(["go", "code"]);
+      bars[0].querySelector<HTMLButtonElement>(".code-copy-btn")!.click();
+      await flush();
+      expect(writeText).toHaveBeenLastCalledWith("var x = 1\n");
+      bars[1].querySelector<HTMLButtonElement>(".code-copy-btn")!.click();
+      await flush();
+      expect(writeText).toHaveBeenLastCalledWith("plain text\n");
+      mounted.app.unmount();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("ignores stale in-flight image capture after navigating to another session", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 880, 220));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      setTransform: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) =>
+      cb(new Blob(["png-data"], { type: "image/png" }))
+    );
+    let resolveImgLoad!: () => void;
+    class DelayedImage {
+      decoding = "";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        resolveImgLoad = () => this.onload?.();
+      }
+    }
+    vi.stubGlobal("Image", DelayedImage);
+    vi.stubGlobal("ClipboardItem", class {
+      constructor(readonly items: Record<string, Blob>) {}
+    });
+    const write = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
+
+    try {
+      const mounted = await mountDetail();
+      mounted.root.querySelector<HTMLButtonElement>("#msg-user-1 .copy-image-btn")!.click();
+      await flush();
+
+      // Navigate away before image rasterization resolves.
+      historyApi.getHistory.mockResolvedValue({ id: "session-2", thread_id: "session-2", updated_at: "v2" });
+      historyApi.getMessages.mockResolvedValue({ messages: [message({ id: "other-msg", text: "Other" })] });
+      await mounted.router.push("/history/session-2");
+      await flush();
+
+      resolveImgLoad();
+      await flush();
+      expect(write).not.toHaveBeenCalled();
+      expect(mounted.root.querySelector(".hd-note")).toBeNull();
+      mounted.app.unmount();
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("supports /, n/N match cycling with reset on query change, and Escape ignoring fullscreen", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    historyApi.getMessages.mockResolvedValue({
+      messages: [
+        message({ id: "m1", role: "user", sequence: 0, text: "alpha one" }),
+        message({ id: "m2", role: "assistant", sequence: 1, text: "alpha two" }),
+        message({ id: "m3", role: "assistant", sequence: 2, text: "beta zero" }),
+      ],
+    });
+    historyApi.searchSession.mockResolvedValueOnce({
+      query: "alpha",
+      matches: [
+        { kind: "message", id: "m1", ref: "0", snippet: "alpha one" },
+        { kind: "message", id: "m2", ref: "1", snippet: "alpha two" },
+      ],
+    }).mockResolvedValueOnce({
+      query: "beta",
+      matches: [
+        { kind: "message", id: "m3", ref: "2", snippet: "beta zero" },
+      ],
+    });
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    const mounted = await mountDetail();
+    // '/' focuses search input.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }));
+    expect(document.activeElement).toBe(mounted.root.querySelector(".search-input"));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(document.activeElement).not.toBe(mounted.root.querySelector(".search-input"));
+
+    const search = mounted.root.querySelector<HTMLInputElement>(".search-input")!;
+    search.value = "alpha";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => window.setTimeout(resolve, 280));
+    await flush();
+
+    // Press 'n' twice to advance through m1 -> m2.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true }));
+    await flush();
+    expect(mounted.root.querySelector("#msg-m1")?.classList.contains("flash")).toBe(true);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true }));
+    await flush();
+    expect(mounted.root.querySelector("#msg-m2")?.classList.contains("flash")).toBe(true);
+
+    // Changing query resets activeMatchIndex so 'n' lands on index 0 (m3).
+    search.value = "beta";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => window.setTimeout(resolve, 280));
+    await flush();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true }));
+    await flush();
+    expect(mounted.root.querySelector("#msg-m3")?.classList.contains("flash")).toBe(true);
+
+    // Escape should not exit Share image mode while document.fullscreenElement is active.
+    const shareBtn = [...mounted.root.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("Share image"))!;
+    shareBtn.click();
+    await flush();
+    expect(mounted.root.querySelector(".image-bar")).not.toBeNull();
+    Object.defineProperty(document, "fullscreenElement", { configurable: true, value: document.body });
+    try {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await flush();
+      expect(mounted.root.querySelector(".image-bar")).not.toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "fullscreenElement");
+    }
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await flush();
+    expect(mounted.root.querySelector(".image-bar")).toBeNull();
+
     mounted.app.unmount();
   });
 });

@@ -5,7 +5,12 @@
         <ArrowLeft :size="16" /> History
       </router-link>
       <div class="hd-title">
-        <h1 class="mono">{{ meta?.thread_id?.slice(0, 20) || sessionId.slice(0, 12) }}</h1>
+        <div class="hd-title-text">
+          <h1 :title="displayTitle">{{ displayTitle }}</h1>
+          <span v-if="hasReadableTitle && meta?.thread_id" class="hd-thread mono" :title="meta.thread_id">
+            {{ meta.thread_id.slice(0, 20) }}
+          </span>
+        </div>
         <AgentBadge v-if="meta?.agent" :agent="meta.agent" />
         <span v-if="meta" class="badge user-badge" :title="meta.source_uid != null ? `UID ${meta.source_uid}` : undefined">{{ sessionUserLabel(meta) }}</span>
         <span class="badge" data-tone="muted">read-only</span>
@@ -23,15 +28,25 @@
       <div class="search">
         <Search :size="15" class="search-icon" />
         <input
+          ref="searchInput"
           v-model="query"
           class="search-input"
           type="search"
-          placeholder="Search this session…"
+          placeholder="Search this session… (/)"
           aria-label="Search this session"
         />
       </div>
       <div class="export" role="group" aria-label="Export whole session">
         <span class="export-label">Export</span>
+        <button
+          type="button"
+          class="export-btn"
+          :class="{ 'export-btn--active': imageSelectMode }"
+          :aria-pressed="imageSelectMode"
+          @click="toggleImageSelectMode"
+        >
+          <ImageIcon :size="13" /> Share image
+        </button>
         <button class="export-btn" :disabled="exporting === 'text'" @click="exportAndCopy('text')">
           <Copy :size="13" /> Copy text
         </button>
@@ -100,20 +115,90 @@
               {{ option.label }}
             </button>
           </div>
-          <span class="message-count">{{ visibleMessages.length }} / {{ messages.length }} messages</span>
+          <div class="message-toolbar__right">
+            <button
+              v-if="outlineItems.length"
+              type="button"
+              class="message-filter__option"
+              :class="{ 'message-filter__option--active': outlineOpen }"
+              :aria-pressed="outlineOpen"
+              @click="outlineOpen = !outlineOpen"
+            >
+              Outline ({{ outlineItems.length }})
+            </button>
+            <span class="message-count">{{ visibleMessages.length }} / {{ messages.length }} messages</span>
+          </div>
         </div>
+        <ConversationOutline
+          v-if="outlineOpen"
+          :items="outlineItems"
+          @jump="jumpToMessage"
+          @close="outlineOpen = false"
+        />
+        <ConversationImageBar
+          v-if="imageSelectMode"
+          :selected-count="selectedVisibleCount"
+          :width="imageWidth"
+          :include-header="imageIncludeHeader"
+          :busy="imageBusyAction !== '' || capturingMessageId !== null"
+          :busy-action="imageBusyAction"
+          @update:width="imageWidth = $event"
+          @update:include-header="imageIncludeHeader = $event"
+          @select-visible="selectAllVisibleMessages"
+          @clear="clearSelectedMessages"
+          @copy-png="exportSelectedAsImage('copy')"
+          @download-png="exportSelectedAsImage('download')"
+          @close="exitImageSelectMode"
+        />
         <article
           v-for="m in visibleMessages"
           :id="`msg-${m.id}`"
           :key="`${sessionId}:${m.id}`"
           class="message"
-          :class="{ 'message--reasoning': m.channel === 'reasoning' }"
+          :class="{
+            'message--reasoning': m.channel === 'reasoning',
+            'message--selected': imageSelectMode && selectedMessageIds.has(m.id),
+          }"
           :data-role="m.role"
         >
           <header>
+            <label v-if="imageSelectMode" class="message-select">
+              <input
+                type="checkbox"
+                :checked="selectedMessageIds.has(m.id)"
+                :aria-label="`Select message #${m.sequence + 1}`"
+                @change="toggleSelectMessage(m.id)"
+              />
+            </label>
             <strong class="role" :data-role="m.role">{{ m.role }}</strong>
             <span v-if="m.channel === 'reasoning'" class="badge" data-tone="muted">reasoning summary</span>
-            <button class="copy" @click="copy(m.copy_text)">Copy</button>
+            <span class="msg-seq mono">#{{ m.sequence + 1 }}</span>
+            <span v-if="m.timestamp" class="msg-time" :title="absoluteTime(m.timestamp)">
+              {{ formatMessageTime(m.timestamp) }}
+            </span>
+            <div class="message-actions">
+              <button
+                v-if="imageSelectMode && m.role === 'user'"
+                type="button"
+                class="select-qa-btn"
+                @click="selectQaTurn(m.id)"
+              >
+                Select Q&amp;A
+              </button>
+              <button
+                type="button"
+                class="copy copy-image-btn"
+                title="Copy message as PNG image"
+                aria-label="Copy message as image"
+                :disabled="capturingMessageId !== null || imageBusyAction !== ''"
+                @click="copyMessageAsImage(m)"
+              >
+                {{ messageImageLabel(m.id) }}
+              </button>
+              <button type="button" class="copy" @click="copyMessageText(m)">
+                {{ copiedMessageId === m.id ? "Copied" : "Copy" }}
+              </button>
+            </div>
           </header>
           <ConversationMarkdown
             v-if="supportsMarkdown(m)"
@@ -240,6 +325,7 @@ import {
   ArrowUp,
   Copy,
   FileDiff,
+  Image as ImageIcon,
   ListTree,
   MessagesSquare,
   Search,
@@ -247,6 +333,7 @@ import {
 } from "@lucide/vue";
 import {
   getHistory,
+  sessionTitle,
   sessionUserLabel,
   getMessages,
   getEvents,
@@ -268,10 +355,19 @@ import {
 } from "../api/insights";
 import SessionWaterfall from "../components/SessionWaterfall.vue";
 import AgentBadge from "../components/AgentBadge.vue";
+import ConversationImageBar from "../components/ConversationImageBar.vue";
+import ConversationOutline, { type OutlineItem } from "../components/ConversationOutline.vue";
 import ConversationMarkdown from "../markdown/ConversationMarkdown";
 import historyMarkdownStyles from "../markdown/history.module.css";
 import { renderMarkdown } from "../markdown/render";
 import { enhanceMermaidBlock } from "../markdown/mermaid";
+import { enhanceCodeBlocks } from "../markdown/code-blocks";
+import {
+  copyPngBlob,
+  downloadPngBlob,
+  renderConversationImage,
+  type ConversationImageMetadata,
+} from "../markdown/conversation-image";
 import {
   createSessionMarkdownRenderer,
   type SessionMarkdownRenderer,
@@ -302,10 +398,40 @@ const activitySpans = ref<ActivitySpan[]>([]);
 const activityError = ref("");
 const selectedEvidence = ref<InsightEvidence | null>(null);
 const tabBody = ref<HTMLElement | null>(null);
+const searchInput = ref<HTMLInputElement | null>(null);
 const diagramBlocks = new WeakSet<HTMLElement>();
+const codeBlocks = new WeakMap<HTMLPreElement, HTMLDivElement>();
 let followDiagramGrowth = false;
 const hasNewContent = ref(false);
 const refreshFailed = ref(false);
+const outlineOpen = ref(false);
+const copiedMessageId = ref<string | null>(null);
+let copiedMessageTimer: ReturnType<typeof setTimeout> | undefined;
+const imageSelectMode = ref(false);
+const selectedMessageIds = ref<Set<string>>(new Set());
+const imageWidth = ref(880);
+const imageIncludeHeader = ref(true);
+const imageBusyAction = ref<"" | "copy" | "download">("");
+const capturingMessageId = ref<string | null>(null);
+const messageImageState = ref<Record<string, "copied" | "saved" | "failed">>({});
+const messageImageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+const hasReadableTitle = computed(() => {
+  if (!meta.value) return false;
+  const candidate = meta.value.display_title || meta.value.ai_title;
+  return Boolean(candidate && candidate.trim());
+});
+
+const displayTitle = computed(() => {
+  if (meta.value && hasReadableTitle.value) {
+    return sessionTitle({
+      thread_id: meta.value.thread_id,
+      ai_title: meta.value.ai_title ?? null,
+      display_title: meta.value.display_title ?? null,
+    });
+  }
+  return meta.value?.thread_id?.slice(0, 20) || sessionId.value.slice(0, 12);
+});
 const versions = new Map<DataKey, HistoryDetail["updated_at"]>();
 const REFRESH_TIMEOUT_MS = 8000;
 let observedMeta: HistoryDetail | null = null;
@@ -323,6 +449,14 @@ const messageHtml = new WeakMap<HistoryMessage, {
 }>();
 let rendererRequest = 0;
 let unmounted = false;
+
+watch(
+  displayTitle,
+  (title) => {
+    if (!unmounted) document.title = `${title} — Agent Observatory`;
+  },
+  { immediate: true },
+);
 
 const evidenceText = computed(() => {
   const evidence = selectedEvidence.value;
@@ -360,6 +494,207 @@ const visibleMessages = computed(() => {
 
 function setMessageFilter(filter: MessageFilter) {
   messageFilter.value = filter;
+}
+
+const outlineItems = computed<OutlineItem[]>(() =>
+  messages.value
+    .filter((message) => message.role === "user")
+    .map((message) => {
+      const firstLine = message.text.split("\n").map((line) => line.trim()).find(Boolean) ?? "(empty prompt)";
+      return {
+        id: message.id,
+        preview: firstLine.length > 90 ? `${firstLine.slice(0, 90)}…` : firstLine,
+        timeLabel: formatMessageTime(message.timestamp),
+      };
+    })
+);
+
+const selectedVisibleCount = computed(() =>
+  visibleMessages.value.reduce((count, message) => count + (selectedMessageIds.value.has(message.id) ? 1 : 0), 0)
+);
+
+function toggleImageSelectMode() {
+  if (imageSelectMode.value) {
+    exitImageSelectMode();
+    return;
+  }
+  if (tab.value !== "conversation") void select("conversation");
+  imageSelectMode.value = true;
+}
+
+function exitImageSelectMode() {
+  imageSelectMode.value = false;
+  selectedMessageIds.value = new Set();
+}
+
+function toggleSelectMessage(id: string) {
+  const next = new Set(selectedMessageIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedMessageIds.value = next;
+}
+
+function selectAllVisibleMessages() {
+  selectedMessageIds.value = new Set(visibleMessages.value.map((message) => message.id));
+}
+
+function clearSelectedMessages() {
+  selectedMessageIds.value = new Set();
+}
+
+function selectQaTurn(userMessageId: string) {
+  const list = visibleMessages.value;
+  const startIndex = list.findIndex((message) => message.id === userMessageId);
+  if (startIndex < 0) return;
+  const turnIds = [list[startIndex].id];
+  for (let i = startIndex + 1; i < list.length; i += 1) {
+    if (list[i].role === "user") break;
+    turnIds.push(list[i].id);
+  }
+  const next = new Set(selectedMessageIds.value);
+  const allSelected = turnIds.every((id) => next.has(id));
+  for (const id of turnIds) {
+    if (allSelected) next.delete(id);
+    else next.add(id);
+  }
+  selectedMessageIds.value = next;
+}
+
+function imageMetadata(): ConversationImageMetadata {
+  return {
+    title: displayTitle.value,
+    agent: meta.value?.agent ?? null,
+    model: meta.value?.model ?? null,
+    cwd: meta.value?.cwd ?? null,
+    threadId: meta.value?.thread_id ?? sessionId.value,
+    timestamp: absoluteTime(meta.value?.updated_at ?? null) || null,
+  };
+}
+
+function imageFilename(suffix: string): string {
+  const base = `${meta.value?.agent || "session"}-${(meta.value?.thread_id || sessionId.value).slice(0, 16)}-${suffix}`;
+  return `${base.replace(/[^a-zA-Z0-9._-]+/g, "-")}.png`;
+}
+
+function messageImageLabel(id: string): string {
+  if (capturingMessageId.value === id) return "Copying…";
+  const state = messageImageState.value[id];
+  if (state === "copied") return "Copied";
+  if (state === "saved") return "Saved PNG";
+  if (state === "failed") return "Failed";
+  return "Image";
+}
+
+function setMessageImageFeedback(id: string, state: "copied" | "saved" | "failed") {
+  messageImageState.value = { ...messageImageState.value, [id]: state };
+  const existing = messageImageTimers.get(id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    const next = { ...messageImageState.value };
+    delete next[id];
+    messageImageState.value = next;
+    messageImageTimers.delete(id);
+  }, 2000);
+  messageImageTimers.set(id, timer);
+}
+
+async function copyMessageAsImage(message: HistoryMessage) {
+  if (capturingMessageId.value !== null || imageBusyAction.value !== "") return;
+  const { signal } = sessionRequests;
+  const element = document.getElementById(`msg-${message.id}`);
+  if (!element) {
+    flashNote("Message element is not available to capture");
+    return;
+  }
+  capturingMessageId.value = message.id;
+  try {
+    const rendered = await renderConversationImage([element], {
+      width: imageWidth.value,
+      includeHeader: true,
+      metadata: {
+        ...imageMetadata(),
+        timestamp: absoluteTime(message.timestamp) || imageMetadata().timestamp,
+      },
+    });
+    if (signal.aborted || unmounted) return;
+    try {
+      await copyPngBlob(rendered.blob);
+      if (signal.aborted || unmounted) return;
+      setMessageImageFeedback(message.id, "copied");
+      flashNote(`Copied message #${message.sequence + 1} as PNG (${rendered.width}×${rendered.height})`);
+    } catch {
+      if (signal.aborted || unmounted) return;
+      const filename = imageFilename(`msg-${message.sequence + 1}`);
+      downloadPngBlob(rendered.blob, filename);
+      setMessageImageFeedback(message.id, "saved");
+      flashNote(`Image clipboard unavailable — downloaded ${filename}`);
+    }
+  } catch (cause) {
+    if (signal.aborted || unmounted) return;
+    setMessageImageFeedback(message.id, "failed");
+    flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
+  } finally {
+    if (!signal.aborted && !unmounted && capturingMessageId.value === message.id) {
+      capturingMessageId.value = null;
+    }
+  }
+}
+
+async function exportSelectedAsImage(action: "copy" | "download") {
+  if (imageBusyAction.value !== "" || capturingMessageId.value !== null) return;
+  const { signal } = sessionRequests;
+  const elements = visibleMessages.value
+    .filter((message) => selectedMessageIds.value.has(message.id))
+    .map((message) => document.getElementById(`msg-${message.id}`))
+    .filter((el): el is HTMLElement => el !== null);
+  if (!elements.length) {
+    flashNote("Select at least one visible message first");
+    return;
+  }
+  imageBusyAction.value = action;
+  try {
+    const rendered = await renderConversationImage(elements, {
+      width: imageWidth.value,
+      includeHeader: imageIncludeHeader.value,
+      metadata: imageMetadata(),
+    });
+    if (signal.aborted || unmounted) return;
+    const filename = imageFilename(`conversation-${elements.length}`);
+    if (action === "download") {
+      downloadPngBlob(rendered.blob, filename);
+      flashNote(`Downloaded ${filename} (${rendered.width}×${rendered.height})`);
+      return;
+    }
+    try {
+      await copyPngBlob(rendered.blob);
+      if (signal.aborted || unmounted) return;
+      flashNote(`Copied ${elements.length} message${elements.length === 1 ? "" : "s"} as PNG (${rendered.width}×${rendered.height})`);
+    } catch {
+      if (signal.aborted || unmounted) return;
+      downloadPngBlob(rendered.blob, filename);
+      flashNote(`Image clipboard unavailable — downloaded ${filename}`);
+    }
+  } catch (cause) {
+    if (signal.aborted || unmounted) return;
+    flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
+  } finally {
+    if (!signal.aborted && !unmounted) imageBusyAction.value = "";
+  }
+}
+
+async function copyMessageText(message: HistoryMessage) {
+  const { signal } = sessionRequests;
+  const ok = await copy(message.copy_text);
+  if (signal.aborted || unmounted) return;
+  if (!ok) {
+    flashNote("Clipboard permission denied");
+    return;
+  }
+  copiedMessageId.value = message.id;
+  clearTimeout(copiedMessageTimer);
+  copiedMessageTimer = setTimeout(() => {
+    if (copiedMessageId.value === message.id) copiedMessageId.value = null;
+  }, 1500);
 }
 
 function nearBottom() {
@@ -438,9 +773,10 @@ function captureScroll({ announce = true, follow = true } = {}) {
   };
 }
 
-function enhanceConversationDiagrams() {
+function enhanceConversationBlocks() {
   const root = tabBody.value;
   if (tab.value !== "conversation" || !root) return;
+  enhanceCodeBlocks(root, codeBlocks, copy);
   const { signal } = sessionRequests;
   const blocks = [...root.querySelectorAll<HTMLElement>("[data-mermaid]")]
     .filter((block) => !diagramBlocks.has(block))
@@ -521,6 +857,7 @@ const searching = ref(false);
 const searchError = ref("");
 const searchNote = ref("");
 const matches = ref<SearchMatch[]>([]);
+const activeMatchIndex = ref(-1);
 const highlightTerm = ref("");
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let searchRequest = 0;
@@ -528,6 +865,7 @@ let searchRequest = 0;
 watch(query, (value) => {
   const request = ++searchRequest;
   clearTimeout(searchTimer);
+  activeMatchIndex.value = -1;
   const term = value.trim();
   if (!term) {
     matches.value = [];
@@ -551,6 +889,7 @@ async function runSearch(term: string, request: number) {
     const result = await searchSession(sessionId.value, term, signal);
     if (!current()) return;
     matches.value = result.matches;
+    activeMatchIndex.value = -1;
     highlightTerm.value = term;
   } catch (cause) {
     if (!current()) return;
@@ -558,6 +897,7 @@ async function runSearch(term: string, request: number) {
     // the box stays useful even before the server search endpoint is live.
     const local = localMatches(term);
     matches.value = local;
+    activeMatchIndex.value = -1;
     highlightTerm.value = term;
     if (local.length) searchNote.value = "server search unavailable — showing local results";
     else searchError.value = cause instanceof Error ? cause.message : "Search failed";
@@ -590,11 +930,40 @@ function snippet(text: string, needle: string): string {
   return (start > 0 ? "…" : "") + text.slice(start, start + 120).replace(/\s+/g, " ").trim() + "…";
 }
 
+async function jumpToMessage(messageId: string) {
+  const { signal } = sessionRequests;
+  if (tab.value !== "conversation") await select("conversation");
+  if (signal.aborted || tab.value !== "conversation") return;
+  if (
+    !visibleMessages.value.some((message) => message.id === messageId)
+    && messages.value.some((message) => message.id === messageId)
+  ) {
+    messageFilter.value = "all";
+  }
+  await nextTick();
+  if (signal.aborted || tab.value !== "conversation") return;
+  const el = document.getElementById(`msg-${messageId}`);
+  if (el) {
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 1600);
+  }
+}
+
 async function gotoMatch(match: SearchMatch) {
   const { signal } = sessionRequests;
+  const matchIdx = matches.value.indexOf(match);
+  if (matchIdx >= 0) activeMatchIndex.value = matchIdx;
   const target: TabKey = match.kind === "tool" ? "tools" : "conversation";
   if (tab.value !== target) await select(target);
   if (signal.aborted || tab.value !== target) return;
+  if (
+    target === "conversation"
+    && !visibleMessages.value.some((message) => message.id === match.id)
+    && messages.value.some((message) => message.id === match.id)
+  ) {
+    messageFilter.value = "all";
+  }
   highlightTerm.value = query.value.trim();
   await nextTick();
   if (signal.aborted || tab.value !== target) return;
@@ -662,15 +1031,49 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 function onBoundaryKey(event: KeyboardEvent) {
-  if (
-    event.defaultPrevented
-    || event.altKey
-    || event.ctrlKey
-    || event.metaKey
-    || event.shiftKey
-    || isEditableTarget(event.target)
-    || (event.key !== "Home" && event.key !== "End")
-  ) {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
+    return;
+  }
+
+  if (event.key === "Escape") {
+    if (document.fullscreenElement) return;
+    if (document.activeElement === searchInput.value) {
+      searchInput.value?.blur();
+      return;
+    }
+    if (imageSelectMode.value) {
+      exitImageSelectMode();
+      return;
+    }
+    if (outlineOpen.value) {
+      outlineOpen.value = false;
+    }
+    return;
+  }
+
+  if (isEditableTarget(event.target)) {
+    return;
+  }
+
+  if (event.key === "/" && !event.shiftKey) {
+    event.preventDefault();
+    searchInput.value?.focus();
+    searchInput.value?.select();
+    return;
+  }
+
+  if ((event.key === "n" || event.key === "N") && matches.value.length > 0) {
+    event.preventDefault();
+    const total = matches.value.length;
+    const step = event.key === "N" || event.shiftKey ? -1 : 1;
+    const nextIndex = activeMatchIndex.value < 0
+      ? (step > 0 ? 0 : total - 1)
+      : (activeMatchIndex.value + step + total) % total;
+    void gotoMatch(matches.value[nextIndex]);
+    return;
+  }
+
+  if (event.shiftKey || (event.key !== "Home" && event.key !== "End")) {
     return;
   }
 
@@ -691,6 +1094,13 @@ function absoluteTime(iso: string | null): string {
   if (!iso) return "";
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+}
+
+function formatMessageTime(iso: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 async function copy(value: string): Promise<boolean> {
@@ -717,13 +1127,51 @@ function select(next: TabKey) {
   return queueUpdate();
 }
 
-function sameRows<Row>(before: Row[], after: Row[]) {
-  return before.length === after.length && after.every((row, index) =>
-    row === before[index] || JSON.stringify(row) === JSON.stringify(before[index]));
+function isSameMessage(left: HistoryMessage, right: HistoryMessage): boolean {
+  return (
+    left === right
+    || (
+      left.id === right.id
+      && left.role === right.role
+      && left.channel === right.channel
+      && left.sequence === right.sequence
+      && left.timestamp === right.timestamp
+      && left.turn_id === right.turn_id
+      && left.text === right.text
+      && left.markdown_text === right.markdown_text
+      && left.copy_text === right.copy_text
+    )
+  );
 }
 
-function replaceRows<Row>(target: Ref<Row[]>, rows: Row[]) {
-  if (sameRows(target.value, rows)) return false;
+function isSameTool(left: HistoryTool, right: HistoryTool): boolean {
+  if (left === right) return true;
+  if (
+    left.id !== right.id
+    || left.call_id !== right.call_id
+    || left.tool_name !== right.tool_name
+    || left.tool_kind !== right.tool_kind
+    || left.command_text !== right.command_text
+    || left.output_text !== right.output_text
+    || left.exit_code !== right.exit_code
+    || left.status !== right.status
+    || left.is_mutating !== right.is_mutating
+    || left.started_at !== right.started_at
+  ) {
+    return false;
+  }
+  return left.arguments_json === right.arguments_json
+    || JSON.stringify(left.arguments_json) === JSON.stringify(right.arguments_json);
+}
+
+function sameRows<Row>(before: Row[], after: Row[], equals?: (left: Row, right: Row) => boolean) {
+  return before.length === after.length && after.every((row, index) =>
+    row === before[index]
+    || (equals ? equals(row, before[index]) : JSON.stringify(row) === JSON.stringify(before[index])));
+}
+
+function replaceRows<Row>(target: Ref<Row[]>, rows: Row[], equals?: (left: Row, right: Row) => boolean) {
+  if (sameRows(target.value, rows, equals)) return false;
   target.value = rows;
   return true;
 }
@@ -732,7 +1180,7 @@ function replaceMessages(rows: HistoryMessage[]) {
   const previous = new Map(messages.value.map((message) => [message.id, message]));
   const next = rows.map((message) => {
     const existing = previous.get(message.id);
-    return existing && JSON.stringify(existing) === JSON.stringify(message) ? existing : message;
+    return existing && isSameMessage(existing, message) ? existing : message;
   });
   if (next.length === messages.value.length && next.every((message, index) => message === messages.value[index])) return false;
   messages.value = next;
@@ -755,7 +1203,7 @@ async function readTab(key: DataKey, id: string, signal: AbortSignal): Promise<(
     }
     case "tools": {
       const result = await getTools(id, signal);
-      return () => replaceRows(tools, result.tools);
+      return () => replaceRows(tools, result.tools, isSameTool);
     }
   }
 }
@@ -877,6 +1325,9 @@ onBeforeUnmount(() => {
   clearInterval(pollTimer);
   clearTimeout(searchTimer);
   clearTimeout(noteTimer);
+  clearTimeout(copiedMessageTimer);
+  for (const timer of messageImageTimers.values()) clearTimeout(timer);
+  messageImageTimers.clear();
   rendererRequest += 1;
   sessionRenderer.value?.clearCache();
   sessionRenderer.value = null;
@@ -885,7 +1336,7 @@ onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 
-watch([tab, tabBody, visibleMessages, loading, error, highlightTerm, sessionRenderer], enhanceConversationDiagrams, { flush: "post" });
+watch([tab, tabBody, visibleMessages, loading, error, highlightTerm, sessionRenderer], enhanceConversationBlocks, { flush: "post" });
 
 watch(sessionId, () => {
   sessionRequests.abort();
@@ -894,6 +1345,9 @@ watch(sessionId, () => {
   checkPending = tabPending = false;
   clearTimeout(searchTimer);
   clearTimeout(noteTimer);
+  clearTimeout(copiedMessageTimer);
+  for (const timer of messageImageTimers.values()) clearTimeout(timer);
+  messageImageTimers.clear();
   sessionRenderer.value?.clearCache();
   observedMeta = meta.value = null;
   messages.value = [];
@@ -914,11 +1368,19 @@ watch(sessionId, () => {
   searchError.value = "";
   searchNote.value = "";
   matches.value = [];
+  activeMatchIndex.value = -1;
   highlightTerm.value = "";
   exporting.value = "";
   exportNote.value = "";
   onlyUnknown.value = false;
   messageFilter.value = "focused";
+  outlineOpen.value = false;
+  copiedMessageId.value = null;
+  imageSelectMode.value = false;
+  selectedMessageIds.value = new Set();
+  imageBusyAction.value = "";
+  capturingMessageId.value = null;
+  messageImageState.value = {};
   void queueUpdate();
   schedulePoll();
 });
@@ -947,10 +1409,25 @@ watch(sessionId, () => {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.hd-title-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 .hd-title h1 {
   margin: 0;
   font-size: 18px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.hd-thread {
+  color: var(--fg-subtle);
+  font-size: 11px;
 }
 .hd-meta {
   display: flex;
@@ -1028,6 +1505,11 @@ watch(sessionId, () => {
 .export-btn:disabled {
   opacity: 0.6;
   cursor: default;
+}
+.export-btn--active {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: var(--accent-weak);
+  color: var(--accent-strong);
 }
 .hd-note {
   margin: 8px 0 0;
@@ -1167,6 +1649,12 @@ watch(sessionId, () => {
   background: var(--accent-weak);
   color: var(--fg);
 }
+.message-toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
 .message-count {
   flex: 0 0 auto;
   color: var(--fg-muted);
@@ -1280,6 +1768,44 @@ watch(sessionId, () => {
   background: transparent;
   border-style: dashed;
   border-color: var(--border);
+}
+.message--selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.message-select {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.message-select input {
+  accent-color: var(--accent);
+}
+.msg-seq,
+.msg-time {
+  color: var(--fg-subtle);
+  font-size: 11px;
+}
+.message-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.message-actions .copy {
+  margin-left: 0;
+}
+.select-qa-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 4px;
+  padding: 3px 8px;
+  background: var(--accent-weak);
+  color: var(--accent-strong);
+  cursor: pointer;
+  font-size: 11px;
+}
+.select-qa-btn:hover {
+  border-color: var(--accent);
 }
 .message header,
 .tool header,

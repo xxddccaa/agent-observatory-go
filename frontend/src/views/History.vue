@@ -23,6 +23,15 @@
             </option>
           </select>
         </label>
+        <label class="agent-filter">
+          <span class="sr-only">Filter sessions by time range</span>
+          <select v-model="timeRange" aria-label="Filter sessions by time range" @change="applyFilters">
+            <option value="">All time</option>
+            <option value="24h">Last 24h</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+          </select>
+        </label>
         <div class="search-box">
           <Search :size="15" />
           <input
@@ -30,13 +39,27 @@
             type="search"
             placeholder="Thread, workspace, title"
             aria-label="Search sessions"
-            @keydown.enter="applyFilters"
+            @keydown.enter="applyFilters(true)"
+            @search="onSearchEvent"
           />
         </div>
+        <label class="subagent-filter">
+          <input v-model="ongoingOnly" type="checkbox" @change="applyFilters" />
+          <span>Ongoing only</span>
+        </label>
         <label class="subagent-filter">
           <input v-model="showSubagents" type="checkbox" @change="applyFilters" />
           <span>Show subagents</span>
         </label>
+        <button
+          v-if="groupedSessions.length > 0"
+          type="button"
+          class="refresh"
+          :title="allGroupsExpanded ? 'Collapse all workspace groups' : 'Expand all workspace groups'"
+          @click="toggleAllGroups"
+        >
+          {{ allGroupsExpanded ? "Collapse all" : "Expand all" }}
+        </button>
         <button class="refresh" title="Refresh history" @click="applyFilters">
           <RefreshCw :size="16" />
           Refresh
@@ -63,13 +86,13 @@
             tabindex="0"
             :id="groupHeaderId(group.path)"
             :aria-controls="groupContentId(group.path)"
-            :aria-expanded="expandedGroups.has(group.path)"
+            :aria-expanded="isGroupExpanded(group.path)"
             @click="onGroupClick(group.path, $event)"
             @keydown.enter.self="toggleGroup(group.path)"
             @keydown.space.self.prevent="toggleGroup(group.path)"
           >
-            <component :is="expandedGroups.has(group.path) ? ChevronDown : ChevronRight" :size="15" />
-            <component :is="expandedGroups.has(group.path) ? FolderOpen : Folder" :size="15" class="group-folder" aria-hidden="true" />
+            <component :is="isGroupExpanded(group.path) ? ChevronDown : ChevronRight" :size="15" />
+            <component :is="isGroupExpanded(group.path) ? FolderOpen : Folder" :size="15" class="group-folder" aria-hidden="true" />
             <span class="group-title">{{ group.label }}</span>
             <span
               v-if="group.workspaceKind"
@@ -91,7 +114,7 @@
             </button>
           </div>
           <div
-            v-show="expandedGroups.has(group.path)"
+            v-show="isGroupExpanded(group.path)"
             :id="groupContentId(group.path)"
             class="group-rows"
             role="region"
@@ -129,8 +152,8 @@
             </router-link>
           </div>
         </section>
-        <button v-if="nextCursor" class="load-more" @click="load(false)">
-          Load more
+        <button v-if="nextCursor" class="load-more" :disabled="loadingMore" @click="load(false)">
+          {{ loadingMore ? "Loading…" : "Load more" }}
         </button>
       </div>
     </template>
@@ -164,8 +187,23 @@ const userListError = ref("");
 const routeSourceUid = typeof route.query.source_uid === "string" ? route.query.source_uid : "";
 const sourceUid = ref(/^\d+$/.test(routeSourceUid) && Number(routeSourceUid) <= 4294967295 ? String(Number(routeSourceUid)) : "");
 let loadRequestId = 0;
+type TimeRangeFilter = "" | "24h" | "7d" | "30d";
+const TIME_RANGE_MS: Record<Exclude<TimeRangeFilter, "">, number> = {
+  "24h": 24 * 3_600_000,
+  "7d": 7 * 86_400_000,
+  "30d": 30 * 86_400_000,
+};
+
 const query = ref(typeof route.query.q === "string" ? route.query.q : "");
+let lastSubmittedQuery = query.value;
+let activeSince: string | undefined;
+const searchAutoExpanded = ref(false);
 const routeAgent = typeof route.query.agent === "string" ? route.query.agent : "";
+const routeRange = typeof route.query.range === "string" ? route.query.range : "";
+const timeRange = ref<TimeRangeFilter>(
+  routeRange === "24h" || routeRange === "7d" || routeRange === "30d" ? routeRange : ""
+);
+const ongoingOnly = ref(route.query.ongoing === "true");
 const showSubagents = ref(route.query.subagents === "true");
 const agent = ref<AgentFilter>(
   AGENT_OPTIONS.some((option) => option.value === routeAgent)
@@ -173,8 +211,10 @@ const agent = ref<AgentFilter>(
     : ""
 );
 const loading = ref(true);
+const loadingMore = ref(false);
 const error = ref("");
 const expandedGroups = ref<Set<string>>(readExpandedGroups());
+const searchCollapsed = ref<Set<string>>(new Set());
 const copiedPath = ref<string | null>(null);
 const UNKNOWN_WORKSPACE = "Unknown workspace";
 const MAX_REMEMBERED_GROUPS = 200;
@@ -314,7 +354,41 @@ function onGroupClick(path: string, event: MouseEvent) {
   toggleGroup(path);
 }
 
+function isGroupExpanded(path: string): boolean {
+  if (searchAutoExpanded.value) {
+    return !searchCollapsed.value.has(path);
+  }
+  return expandedGroups.value.has(path);
+}
+
+const allGroupsExpanded = computed(() =>
+  groupedSessions.value.length > 0
+  && groupedSessions.value.every((group) => isGroupExpanded(group.path))
+);
+
+function toggleAllGroups() {
+  if (searchAutoExpanded.value) {
+    searchCollapsed.value = allGroupsExpanded.value
+      ? new Set(groupedSessions.value.map((group) => group.path))
+      : new Set();
+    return;
+  }
+  if (allGroupsExpanded.value) {
+    expandedGroups.value = new Set();
+  } else {
+    expandedGroups.value = new Set(groupedSessions.value.map((group) => group.path));
+  }
+  persistExpandedGroups();
+}
+
 function toggleGroup(path: string) {
+  if (searchAutoExpanded.value) {
+    const next = new Set(searchCollapsed.value);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    searchCollapsed.value = next;
+    return;
+  }
   const next = new Set(expandedGroups.value);
   if (next.has(path)) next.delete(path);
   else next.add(path);
@@ -326,8 +400,15 @@ function shortThreadId(threadId: string): string {
   return threadId.length > 18 ? `${threadId.slice(0, 18)}...` : threadId;
 }
 
-function shortHostRunId(runId: string): string {
-  return runId.length > 20 ? `${runId.slice(0, 20)}...` : runId;
+function sinceForRange(range: TimeRangeFilter): string | undefined {
+  if (!range) return undefined;
+  return new Date(Date.now() - TIME_RANGE_MS[range]).toISOString();
+}
+
+function onSearchEvent() {
+  // Browsers fire `search` after Enter as well as on clear; skip if Enter already submitted it.
+  if (query.value === lastSubmittedQuery) return;
+  void applyFilters(true);
 }
 
 async function copyWorkspace(path: string): Promise<void> {
@@ -344,8 +425,14 @@ async function copyWorkspace(path: string): Promise<void> {
 
 async function load(reset = true) {
   const requestId = ++loadRequestId;
-  if (reset) nextCursor.value = null;
-  loading.value = true;
+  if (reset) {
+    nextCursor.value = null;
+    activeSince = sinceForRange(timeRange.value);
+    loading.value = true;
+    loadingMore.value = false;
+  } else {
+    loadingMore.value = true;
+  }
   error.value = "";
   try {
     const response = await listHistory({
@@ -354,7 +441,9 @@ async function load(reset = true) {
       q: query.value,
       agent: agent.value || undefined,
       sourceUid: sourceUid.value === "" ? undefined : Number(sourceUid.value),
+      isOngoing: ongoingOnly.value ? true : undefined,
       includeSubagents: showSubagents.value,
+      since: activeSince,
     });
     if (requestId !== loadRequestId) return;
     sessions.value = reset
@@ -365,17 +454,29 @@ async function load(reset = true) {
     if (requestId !== loadRequestId) return;
     error.value = cause instanceof Error ? cause.message : "Unable to load history";
   } finally {
-    if (requestId === loadRequestId) loading.value = false;
+    if (requestId === loadRequestId) {
+      loading.value = false;
+      loadingMore.value = false;
+    }
   }
 }
 
-async function applyFilters() {
+async function applyFilters(fromSearch: boolean | Event = false) {
   loadRequestId++;
   nextCursor.value = null;
+  lastSubmittedQuery = query.value;
+  searchCollapsed.value = new Set();
+  if (fromSearch === true) {
+    searchAutoExpanded.value = query.value.trim() !== "";
+  } else if (!query.value.trim()) {
+    searchAutoExpanded.value = false;
+  }
   const nextQuery: Record<string, string> = {};
   if (query.value) nextQuery.q = query.value;
   if (agent.value) nextQuery.agent = agent.value;
   if (sourceUid.value !== "") nextQuery.source_uid = sourceUid.value;
+  if (timeRange.value) nextQuery.range = timeRange.value;
+  if (ongoingOnly.value) nextQuery.ongoing = "true";
   if (showSubagents.value) nextQuery.subagents = "true";
   await router.replace({ query: nextQuery });
   void loadUsers();
@@ -425,8 +526,8 @@ onBeforeUnmount(() => { loadRequestId++; });
 
 <style scoped>
 .list-page { max-width: 1120px; margin: 0 auto; padding: 30px 22px; }
-.page-header { display: flex; align-items: end; justify-content: space-between; margin-bottom: 24px; }
-.header-actions { display: flex; align-items: center; gap: 8px; }
+.page-header { display: flex; align-items: end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
+.header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .agent-filter select { height: 34px; min-width: 126px; border: 1px solid var(--border); border-radius: 5px; padding: 0 28px 0 9px; background: var(--panel); color: var(--fg); cursor: pointer; }
 .search-box { height: 34px; min-width: 260px; display: flex; align-items: center; gap: 7px; padding: 0 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--fg-muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

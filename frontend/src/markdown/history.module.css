@@ -156,6 +156,47 @@
   tab-size: 4;
 }
 
+.markdown-body :global(.code-block-bar) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  background: var(--panel-2);
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.markdown-body :global(.code-block-bar) + pre {
+  margin-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.markdown-body :global(.code-block-lang) {
+  font-family: var(--mono);
+  text-transform: lowercase;
+}
+
+.markdown-body :global(.code-copy-btn) {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.markdown-body :global(.code-copy-btn:hover) {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
 .markdown-body pre code {
   padding: 0;
   border: 0;
@@ -329,6 +370,18 @@
   margin: 0;
   padding: 8px 12px;
   color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.markdown-body :global(.mermaid-toolbar button:disabled) {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+.markdown-body :global(.mermaid-copy-error) {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--danger);
   font-size: 12px;
 }
 

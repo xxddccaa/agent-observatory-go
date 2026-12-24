@@ -108,7 +108,7 @@ const healthProblem = computed(() => {
   if (apiOffline.value) {
     return {
       title: "Observatory API is offline.",
-      detail: "Start it with `agent-observatory up`, then retry.",
+      detail: "Start it with `agent-observatory` (or `aobs`), then retry.",
     };
   }
   if (readiness.value?.status !== "degraded") return null;

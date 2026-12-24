@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/agent-observatory/agent-observatory-go/internal/model"
 	"github.com/agent-observatory/agent-observatory-go/internal/redact"
@@ -49,6 +50,19 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		uid := int64(parsed)
 		sourceUID = &uid
 	}
+	var since *string
+	if values, exists := q["since"]; exists {
+		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+			writeError(w, r, http.StatusBadRequest, "bad_request", "invalid since", false)
+			return
+		}
+		trimmed := strings.TrimSpace(values[0])
+		if _, err := model.ParseUTC(trimmed); err != nil {
+			writeError(w, r, http.StatusBadRequest, "bad_request", "since must be a valid RFC3339 timestamp", false)
+			return
+		}
+		since = &trimmed
+	}
 	res, err := s.store.ListSessions(r.Context(), model.SessionListFilter{
 		SourceUID:        sourceUID,
 		Limit:            limit,
@@ -58,6 +72,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID:      strings.TrimSpace(q.Get("workspace_id")),
 		IsOngoing:        isOngoing,
 		IncludeSubagents: includeSub,
+		Since:            since,
 	})
 	if err != nil {
 		writeStoreError(w, r, err)
@@ -99,9 +114,23 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range msgs {
-		msgs[i].Text = redact.Strings(msgs[i].Text)
-		msgs[i].MarkdownText = redact.Ptr(msgs[i].MarkdownText)
-		msgs[i].CopyText = redact.Strings(msgs[i].CopyText)
+		origText := msgs[i].Text
+		redactedText := redact.Strings(origText)
+		msgs[i].Text = redactedText
+		// Text, MarkdownText, and CopyText are usually identical; reuse the redacted copy to avoid tripling regex work.
+		if msgs[i].MarkdownText != nil {
+			if *msgs[i].MarkdownText == origText {
+				md := redactedText
+				msgs[i].MarkdownText = &md
+			} else {
+				msgs[i].MarkdownText = redact.Ptr(msgs[i].MarkdownText)
+			}
+		}
+		if msgs[i].CopyText == origText {
+			msgs[i].CopyText = redactedText
+		} else {
+			msgs[i].CopyText = redact.Strings(msgs[i].CopyText)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
@@ -210,7 +239,11 @@ func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
 		for _, ev := range events {
 			rawList = append(rawList, redact.JSON(ev.RawJSON))
 		}
-		encoded, _ := json.MarshalIndent(rawList, "", "  ")
+		encoded, err := json.MarshalIndent(rawList, "", "  ")
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "internal_error", "Failed to encode session export", true)
+			return
+		}
 		content = string(encoded)
 	} else {
 		msgs, err := s.store.ListSessionMessages(r.Context(), id)
@@ -231,9 +264,13 @@ func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	agentSlug := strings.TrimSpace(sess.Agent)
+	if agentSlug == "" {
+		agentSlug = "agent"
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"format":   format,
-		"filename": fmt.Sprintf("%s-%s.%s", sess.Agent, sess.ThreadID, ext),
+		"filename": fmt.Sprintf("%s-%s.%s", agentSlug, sess.ThreadID, ext),
 		"content":  content,
 	})
 }
@@ -283,8 +320,17 @@ func interleaveTranscript(events []model.AgentEvent, msgs []model.Message, tools
 	return items
 }
 
+func capitalizeLabel(value, fallback string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fallback
+	}
+	_, size := utf8.DecodeRuneInString(trimmed)
+	return strings.ToUpper(trimmed[:size]) + trimmed[size:]
+}
+
 func roleLabel(m *model.Message) string {
-	base := strings.ToUpper(m.Role[:1]) + m.Role[1:]
+	var base string
 	switch m.Role {
 	case "user":
 		base = "User"
@@ -294,6 +340,8 @@ func roleLabel(m *model.Message) string {
 		base = "System"
 	case "developer":
 		base = "Developer"
+	default:
+		base = capitalizeLabel(m.Role, "Message")
 	}
 	if m.Channel == "reasoning" {
 		return base + " (reasoning)"
@@ -303,7 +351,7 @@ func roleLabel(m *model.Message) string {
 
 func renderTranscriptText(sess model.SessionDetail, items []transcriptItem) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s session %s\n", strings.ToUpper(sess.Agent[:1])+sess.Agent[1:], sess.ThreadID)
+	fmt.Fprintf(&b, "%s session %s\n", capitalizeLabel(sess.Agent, "Agent"), sess.ThreadID)
 	if sess.Model != nil {
 		fmt.Fprintf(&b, "Model: %s\n", *sess.Model)
 	}
@@ -335,7 +383,7 @@ func renderTranscriptText(sess model.SessionDetail, items []transcriptItem) stri
 
 func renderTranscriptMarkdown(sess model.SessionDetail, items []transcriptItem) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s session `%s`\n\n", strings.ToUpper(sess.Agent[:1])+sess.Agent[1:], sess.ThreadID)
+	fmt.Fprintf(&b, "# %s session `%s`\n\n", capitalizeLabel(sess.Agent, "Agent"), sess.ThreadID)
 	if sess.Model != nil {
 		fmt.Fprintf(&b, "- **Model:** %s\n", *sess.Model)
 	}

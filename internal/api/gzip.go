@@ -1,20 +1,22 @@
 package api
 
 import (
-	"compress/gzip"
 	"io"
 	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 const minGzipLength = 1024
 
 var gzipWriterPool = sync.Pool{
 	New: func() any {
-		w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		// Level 3 balances fast dynamic JSON compression with strong ratio over narrow links.
+		w, _ := gzip.NewWriterLevel(io.Discard, 3)
 		return w
 	},
 }

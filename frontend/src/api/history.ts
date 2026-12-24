@@ -53,6 +53,8 @@ export interface HistoryDetail {
   thread_id: string;
   rollout_path: string;
   cwd: string | null;
+  ai_title?: string | null;
+  display_title?: string | null;
   model: string | null;
   turn_count: number;
   total_tokens: number;
@@ -171,6 +173,7 @@ export function listHistory(options: {
   isOngoing?: boolean;
   agent?: string;
   includeSubagents?: boolean;
+  since?: string;
 } = {}): Promise<HistoryList> {
   const params = new URLSearchParams();
   if (options.limit) params.set("limit", String(options.limit));
@@ -182,6 +185,7 @@ export function listHistory(options: {
   if (options.isOngoing !== undefined) {
     params.set("is_ongoing", String(options.isOngoing));
   }
+  if (options.since) params.set("since", options.since);
   const suffix = params.size ? `?${params.toString()}` : "";
   return get<HistoryList>(`/api/sessions${suffix}`);
 }

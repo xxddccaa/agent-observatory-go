@@ -48,6 +48,14 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 		clauses = append(clauses, `s.agent = ?`)
 		args = append(args, filter.Agent)
 	}
+	if filter.Since != nil && strings.TrimSpace(*filter.Since) != "" {
+		parsedSince, err := model.ParseUTC(strings.TrimSpace(*filter.Since))
+		if err != nil {
+			return model.SessionListResult{}, ErrInvalidFilter
+		}
+		clauses = append(clauses, fmt.Sprintf(`%s >= ?`, sessionActivityExpr))
+		args = append(args, model.FormatUTC(parsedSince))
+	}
 	if filter.Cursor != "" {
 		cursorTime, cursorID, err := decodeSessionCursor(filter.Cursor)
 		if err != nil {
@@ -86,9 +94,9 @@ func (s *Store) ListSessions(ctx context.Context, filter model.SessionListFilter
 		FROM agent_sessions s
 		LEFT JOIN workspaces w ON w.id = s.workspace_id
 		%s
-		ORDER BY sort_activity_at DESC, s.id DESC
+		ORDER BY %s DESC, s.id DESC
 		LIMIT ?
-	`, sessionActivityExpr, whereSQL)
+	`, sessionActivityExpr, whereSQL, sessionActivityExpr)
 	args = append(args, limit+1)
 
 	rows, err := s.reader.QueryContext(ctx, querySQL, args...)

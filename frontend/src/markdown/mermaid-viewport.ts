@@ -1,3 +1,5 @@
+import { copyMermaidSnapshot, type MermaidSnapshotView } from "./mermaid-image";
+
 interface Point {
   x: number;
   y: number;
@@ -147,5 +149,12 @@ export function attachMermaidViewport(canvas: HTMLElement, image: HTMLImageEleme
     event.preventDefault();
   });
 
-  return paint;
+  function snapshotView(): MermaidSnapshotView {
+    return { scale: currentScale(), x: view?.x ?? 0, y: view?.y ?? 0 };
+  }
+
+  return {
+    paint,
+    copy: () => copyMermaidSnapshot(canvas, image, snapshotView()),
+  };
 }

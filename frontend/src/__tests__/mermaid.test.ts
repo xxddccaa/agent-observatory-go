@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { installMermaidFrame } from "../markdown/mermaid-frame";
 import type { MermaidFrame } from "../markdown/mermaid-frame-client";
 import { createMermaidRenderer, sanitizeMermaidSvg } from "../markdown/mermaid";
+import { copyMermaidSnapshot } from "../markdown/mermaid-image";
 
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 260"><title>Flow</title><text>Example</text></svg>';
 const mermaid = vi.hoisted(() => ({
@@ -17,7 +18,61 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function mockRasterizer() {
+  const context = { setTransform: vi.fn(), fillRect: vi.fn(), drawImage: vi.fn() };
+  const png = new Blob(["png"], { type: "image/png" });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => callback(png));
+  vi.stubGlobal("ClipboardItem", class {
+    constructor(readonly types: Record<string, Blob>) {}
+  });
+  return { context, png };
+}
+
+function diagramCanvas() {
+  const canvas = document.createElement("div");
+  const image = document.createElement("img");
+  Object.defineProperties(canvas, { clientWidth: { value: 640 }, clientHeight: { value: 360 } });
+  Object.defineProperties(image, {
+    width: { value: 1200 }, height: { value: 600 }, complete: { value: true }, naturalWidth: { value: 1200 },
+  });
+  return { canvas, image };
+}
+
 describe("Mermaid renderer", () => {
+  it("copies the current zoomed and panned viewport as a PNG", async () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const { context, png } = mockRasterizer();
+    const { canvas, image } = diagramCanvas();
+    const write = vi.fn().mockResolvedValue(undefined);
+
+    await copyMermaidSnapshot(canvas, image, { scale: 0.5, x: -100, y: 50 }, { write });
+
+    const output = vi.mocked(HTMLCanvasElement.prototype.toBlob).mock.instances[0]!;
+    expect(output.width).toBe(1280);
+    expect(output.height).toBe(720);
+    expect(context.setTransform).toHaveBeenCalledWith(2, 0, 0, 2, 0, 0);
+    expect(context.fillRect).toHaveBeenCalledWith(0, 0, 640, 360);
+    expect(context.drawImage).toHaveBeenCalledWith(image, -80, 80, 600, 300);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0][0].types["image/png"]).toBe(png);
+  });
+
+  it("propagates clipboard failures and rejects unavailable image clipboard support", async () => {
+    mockRasterizer();
+    const { canvas, image } = diagramCanvas();
+    const view = { scale: 1, x: 0, y: 0 };
+    const denied = new Error("clipboard permission denied");
+    await expect(copyMermaidSnapshot(canvas, image, view, { write: vi.fn().mockRejectedValue(denied) })).rejects.toBe(denied);
+    vi.stubGlobal("ClipboardItem", undefined);
+    await expect(copyMermaidSnapshot(canvas, image, view, { write: vi.fn() })).rejects.toThrow("Image clipboard is unavailable");
+  });
+
   it("shares work in progress and avoids evicting a batch's cache hits to make room for queued misses", async () => {
     const draw = vi.fn().mockResolvedValue(SVG);
     const render = createMermaidRenderer(draw, 24);

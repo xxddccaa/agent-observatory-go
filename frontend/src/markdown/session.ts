@@ -250,7 +250,8 @@ export async function createSessionMarkdownRenderer(
     if (cached !== null) return cached;
 
     try {
-      const html = highlighter.codeToHtml(source, { lang: normalized, theme: THEME });
+      const rawHtml = highlighter.codeToHtml(source, { lang: normalized, theme: THEME });
+      const html = rawHtml.replace(/^<pre\b/, `<pre data-language="${normalized}"`);
       writeCache(key, html);
       return html;
     } catch {
