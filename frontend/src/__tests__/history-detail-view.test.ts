@@ -1170,8 +1170,113 @@ describe("HistoryDetail selection image capture and export privacy", () => {
     expect(capturedSvgs[0]).not.toContain("bold");
     expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("Copied selection as PNG");
     expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).toBeNull();
-    expect(imageBtn.title).toBe("Copy message as PNG image");
-    expect(imageBtn.getAttribute("aria-label")).toBe("Copy message as image");
+    expect(imageBtn.title).toBe("Copy selection as PNG image");
+    expect(imageBtn.getAttribute("aria-label")).toBe("Copy selection as image");
+    mounted.app.unmount();
+  });
+
+  it("keeps the selection target and exports the selection on repeated mousedown/mouseup/click", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    const { write } = stubImageExport();
+    historyApi.getMessages.mockResolvedValue({
+      messages: [
+        message({
+          id: "assistant-1",
+          role: "assistant",
+          sequence: 0,
+          text: "Assistant answer with **bold** and details.",
+          markdown_text: "Assistant answer with **bold** and details.",
+        }),
+      ],
+    });
+
+    const mounted = await mountDetail();
+    const textNode = mounted.root.querySelector("#msg-assistant-1 .message-body p")!.firstChild!;
+    selectText(textNode, 0, textNode, 9);
+    await flush();
+
+    const clickImageButton = async () => {
+      const imageBtn = mounted.root.querySelector<HTMLButtonElement>("#msg-assistant-1 .copy-image-btn")!;
+      const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      imageBtn.dispatchEvent(mousedown);
+      expect(mousedown.defaultPrevented).toBe(true);
+      imageBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      await flush();
+      expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).not.toBeNull();
+      imageBtn.click();
+      await flush();
+      expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).toBeNull();
+      expect(imageBtn.title).toBe("Copy selection as PNG image");
+      expect(imageBtn.getAttribute("aria-label")).toBe("Copy selection as image");
+    };
+
+    const initialBtn = mounted.root.querySelector<HTMLButtonElement>("#msg-assistant-1 .copy-image-btn")!;
+    expect(initialBtn.textContent?.trim()).toBe("Image (selection)");
+    expect(initialBtn.title).toBe("Copy selection as PNG image");
+
+    await clickImageButton();
+    expect(write).toHaveBeenCalledOnce();
+    expect(capturedSvgs).toHaveLength(1);
+    expect(capturedSvgs[0]).toContain("Assistant");
+    expect(capturedSvgs[0]).not.toContain("bold");
+
+    await clickImageButton();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(capturedSvgs).toHaveLength(2);
+    expect(capturedSvgs[1]).toContain("Assistant");
+    expect(capturedSvgs[1]).not.toContain("bold");
+
+    window.getSelection()?.removeAllRanges();
+    document.dispatchEvent(new Event("selectionchange"));
+    await flush();
+    const clearedBtn = mounted.root.querySelector<HTMLButtonElement>("#msg-assistant-1 .copy-image-btn")!;
+    expect(clearedBtn.title).toBe("Copy message as PNG image");
+    expect(clearedBtn.getAttribute("aria-label")).toBe("Copy message as image");
+    clearedBtn.click();
+    await flush();
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(capturedSvgs).toHaveLength(3);
+    expect(capturedSvgs[2]).toContain("Assistant answer with");
+    expect(capturedSvgs[2]).toContain("bold");
+    mounted.app.unmount();
+  });
+
+  it("sanitizes visible export titles when exporting a selection with paths hidden", async () => {
+    sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
+    const { write } = stubImageExport();
+    updateImageExportSettings({ showUserMessages: true, pathDisplay: "hidden" });
+    historyApi.getHistory.mockResolvedValue({
+      id: "session-1",
+      thread_id: "session-1",
+      display_title: "Open /Users/alice/project/a.ts",
+      cwd: "/Users/alice/project",
+      model: "e2e-model",
+      updated_at: "v1",
+    });
+    historyApi.getMessages.mockResolvedValue({
+      messages: [
+        message({
+          id: "assistant-1",
+          role: "assistant",
+          sequence: 0,
+          text: "Assistant answer with **bold** and details.",
+          markdown_text: "Assistant answer with **bold** and details.",
+        }),
+      ],
+    });
+
+    const mounted = await mountDetail();
+    const textNode = mounted.root.querySelector("#msg-assistant-1 .message-body p")!.firstChild!;
+    selectText(textNode, 0, textNode, 9);
+    await flush();
+    findButton(mounted.root, "Copy selection PNG")!.click();
+    await flush();
+    expect(write).toHaveBeenCalledOnce();
+    expect(capturedSvgs).toHaveLength(1);
+    expect(capturedSvgs[0]).toContain("Open [path]");
+    expect(capturedSvgs[0]).toContain("Assistant");
+    expect(capturedSvgs[0]).not.toContain("/Users/alice/project");
+    expect(capturedSvgs[0]).not.toContain("a.ts");
     mounted.app.unmount();
   });
 
@@ -1209,8 +1314,8 @@ describe("HistoryDetail selection image capture and export privacy", () => {
     expect(capturedSvgs[0]).not.toContain("bold");
     expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("downloaded");
     expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).toBeNull();
-    expect(imageBtn.title).toBe("Copy message as PNG image");
-    expect(imageBtn.getAttribute("aria-label")).toBe("Copy message as image");
+    expect(imageBtn.title).toBe("Copy selection as PNG image");
+    expect(imageBtn.getAttribute("aria-label")).toBe("Copy selection as image");
     mounted.app.unmount();
   });
 

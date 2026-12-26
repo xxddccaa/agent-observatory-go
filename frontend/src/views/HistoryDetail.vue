@@ -674,7 +674,12 @@ function currentMessageRange(): { range: Range; startMessage: HTMLElement; endMe
   return { range, startMessage, endMessage };
 }
 
-function clearSelectionBubble() {
+function hideSelectionBubble() {
+  // Closing the bubble must not discard the live browser selection or its message target.
+  selectionBubble.value = null;
+}
+
+function clearSelectionState() {
   selectionBubble.value = null;
   selectionTargetMessageId.value = null;
   activeSelectionRange = null;
@@ -683,7 +688,7 @@ function clearSelectionBubble() {
 function updateSelectionBubble() {
   const info = currentMessageRange();
   if (!info) {
-    clearSelectionBubble();
+    clearSelectionState();
     return;
   }
   activeSelectionRange = info.range.cloneRange();
@@ -732,7 +737,7 @@ async function copyMessageAsImage(message: HistoryMessage) {
   const selected = range !== null;
   if (message.role === "user" && !imageExportSettings.showUserMessages) {
     flashNote(userMessagesHiddenNote());
-    if (selected) clearSelectionBubble();
+    if (selected) hideSelectionBubble();
     return;
   }
   const element = document.getElementById(`msg-${message.id}`);
@@ -784,7 +789,7 @@ async function copyMessageAsImage(message: HistoryMessage) {
   } finally {
     if (!signal.aborted && !unmounted) {
       if (capturingMessageId.value === message.id) capturingMessageId.value = null;
-      if (selected) clearSelectionBubble();
+      if (selected) hideSelectionBubble();
     }
   }
 }
@@ -844,12 +849,12 @@ async function copySelectionAsImage(action: "copy" | "download") {
   const range = activeSelectionRangeForExport();
   if (!root || !range) {
     flashNote("Select some message text first");
-    clearSelectionBubble();
+    clearSelectionState();
     return;
   }
   if (!selectionIntersectsMessageBody(range, root)) {
     flashNote("Selection does not include any exportable message text");
-    clearSelectionBubble();
+    clearSelectionState();
     return;
   }
   const showUserMessages = imageExportSettings.showUserMessages;
@@ -864,7 +869,7 @@ async function copySelectionAsImage(action: "copy" | "download") {
         ? userMessagesHiddenNote(hiddenUserCount)
         : "Selection does not include any exportable message text",
     );
-    clearSelectionBubble();
+    hideSelectionBubble();
     return;
   }
   selectionImageBusy.value = true;
@@ -898,7 +903,7 @@ async function copySelectionAsImage(action: "copy" | "download") {
   } finally {
     if (!signal.aborted && !unmounted) {
       selectionImageBusy.value = false;
-      clearSelectionBubble();
+      hideSelectionBubble();
     }
   }
 }
@@ -1566,7 +1571,7 @@ onBeforeUnmount(() => {
 watch([tab, tabBody, visibleMessages, loading, error, highlightTerm, sessionRenderer], enhanceConversationBlocks, { flush: "post" });
 
 watch([tab, visibleMessages], () => {
-  if (!currentMessageRange()) clearSelectionBubble();
+  if (!currentMessageRange()) clearSelectionState();
 });
 
 watch(sessionId, () => {
@@ -1613,7 +1618,7 @@ watch(sessionId, () => {
   capturingMessageId.value = null;
   messageImageState.value = {};
   selectionImageBusy.value = false;
-  clearSelectionBubble();
+  clearSelectionState();
   void queueUpdate();
   schedulePoll();
 });

@@ -22,11 +22,13 @@ const POSIX_HOME_RE = /^\/(?:Users|home)\/([^/\\]+)(\/.*)?$/;
 const WINDOWS_HOME_RE = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)([\\/].*)?$/i;
 const URL_PATTERN_SOURCE = String.raw`\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\x60]+`;
 const PATH_BOUNDARY = "(^|[^A-Za-z0-9_.\\-/\\\\:])";
-const HIDDEN_SEGMENT = /[^\/\\\s"'`<>()\[\]{},;:]+/.source;
-const HIDDEN_WINDOWS_SEGMENT = /[^\\\/\s"'`<>()\[\]{},;:|?*]+/.source;
-const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*\\/)*${HIDDEN_SEGMENT}\\/?)`;
-const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_SEGMENT}(?: ${HIDDEN_WINDOWS_SEGMENT})*[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
-const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*[\\\\/])*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_SEGMENT = /[^\/\\\s"'`<>()\[\]{},;:|&>]+/.source;
+const HIDDEN_WINDOWS_SEGMENT = /[^\\\/\s"'`<>()\[\]{},;:|?*&]+/.source;
+const HIDDEN_SPACED_SEGMENT = `${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})?`;
+const HIDDEN_WINDOWS_SPACED_SEGMENT = `${HIDDEN_WINDOWS_SEGMENT}(?: ${HIDDEN_WINDOWS_SEGMENT})?`;
+const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_SPACED_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_SPACED_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
+const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_SPACED_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
 const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
 const WINDOWS_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}([A-Za-z]:[\\\\/]Users[\\\\/][^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)([\\\\/])?`;
 
@@ -330,7 +332,7 @@ function hiddenCwdEdits(segment: string, cwd: string): PathTextEdit[] {
   if (!cwd) return [];
   const source =
     `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])` +
-    `(?:[\\\\/](?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
+    `(?:[\\\\/](?:${HIDDEN_SPACED_SEGMENT}[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
   return collectRegexEdits(segment, source, cwdFlags(cwd), (match, sourceText) => {
     const lead = match[1].length;
     const start = match.index + lead;

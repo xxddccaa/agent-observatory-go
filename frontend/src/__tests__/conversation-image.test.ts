@@ -352,6 +352,9 @@ describe("image export path sanitization", () => {
     expect(sanitizeExportPathText("don't hide '/Users/alice/work/研发/机密.ts' now", cwd, "hidden")).toBe(
       "don't hide '[path]' now",
     );
+    expect(
+      sanitizeExportPathText('Open "/Users/alice/My Very Long Docs/secret.ts" now', cwd, "hidden"),
+    ).toBe('Open "[path]" now');
   });
 
   it("keeps adjacent prose and URLs intact around quoted, spaced and Unicode paths", () => {
@@ -371,6 +374,36 @@ describe("image export path sanitization", () => {
         "hidden",
       ),
     ).toBe(`See "https://example.com/Users/alice/My%20Docs/a.ts" and [path]`);
+  });
+
+  it("stops unquoted spaced paths at prose, commands and pipes while keeping spaced directories", () => {
+    const cwd = "/workspace/demo";
+    expect(sanitizeExportPathText("Compare /tmp/a with src/main.ts and report.", cwd, "hidden")).toBe(
+      "Compare [path] with src/main.ts and report.",
+    );
+    expect(sanitizeExportPathText("cat /tmp/a | grep src/main.ts", cwd, "hidden")).toBe(
+      "cat [path] | grep src/main.ts",
+    );
+    expect(
+      sanitizeExportPathText("Compare /tmp/a with src/main.ts and /var/b with lib/util.ts.", cwd, "hidden"),
+    ).toBe("Compare [path] with src/main.ts and [path] with lib/util.ts.");
+    expect(
+      sanitizeExportPathText(
+        "Compare /workspace/demo/a with src/main.ts and read /workspace/demo/My Docs/secret.ts.",
+        cwd,
+        "hidden",
+      ),
+    ).toBe("Compare [path] with src/main.ts and read [path].");
+    expect(
+      sanitizeExportPathText("cat /workspace/demo/My Docs/secret.ts | grep main", cwd, "hidden"),
+    ).toBe("cat [path] | grep main");
+    expect(
+      sanitizeExportPathText(
+        "Compare C:\\tmp\\a with src\\main.cs and type C:\\Users\\alice\\My Docs\\secret.ts | findstr main",
+        "C:\\Users\\alice\\proj",
+        "hidden",
+      ),
+    ).toBe("Compare [path] with src\\main.cs and type [path] | findstr main");
   });
 });
 
@@ -528,6 +561,53 @@ describe("buildExportCard privacy options", () => {
     const messages = card.querySelector(".export-messages");
     expect(messages?.textContent).not.toContain("frontend/src/App.vue");
     expect(messages?.textContent).toContain("[path]");
+  });
+
+  it("sanitizes visible titles in relative, hidden and absolute modes while keeping hideTitle priority", () => {
+    const titleMetadata = {
+      ...metadata,
+      title: "Open /Users/alice/project/a.ts then read /Users/alice/notes/todo.md",
+      cwd: "/Users/alice/project",
+    };
+
+    const absolute = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "absolute" });
+    expect(absolute.querySelector(".export-title")?.textContent).toBe(titleMetadata.title);
+
+    const relative = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "relative" });
+    expect(relative.querySelector(".export-title")?.textContent).toBe("Open a.ts then read ~/notes/todo.md");
+    expect(relative.querySelector(".export-header")?.textContent).not.toContain("/Users/alice/project");
+
+    const hidden = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "hidden" });
+    expect(hidden.querySelector(".export-title")?.textContent).toBe("Open [path] then read [path]");
+    expect(hidden.querySelector(".export-header")?.textContent).not.toContain("/Users/alice");
+
+    const overridden = buildExportCard([messageElement()], {
+      metadata: titleMetadata,
+      pathDisplay: "hidden",
+      hideTitle: true,
+    });
+    expect(overridden.querySelector(".export-title")?.textContent).toBe("Assistant response");
+  });
+
+  it("preserves URLs in visible titles across path display modes", () => {
+    const titleMetadata = {
+      ...metadata,
+      title: "See https://example.com/Users/alice/project/a.ts and /Users/alice/project/b.ts",
+      cwd: "/Users/alice/project",
+    };
+
+    const absolute = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "absolute" });
+    expect(absolute.querySelector(".export-title")?.textContent).toBe(titleMetadata.title);
+
+    const relative = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "relative" });
+    expect(relative.querySelector(".export-title")?.textContent).toBe(
+      "See https://example.com/Users/alice/project/a.ts and b.ts",
+    );
+
+    const hidden = buildExportCard([messageElement()], { metadata: titleMetadata, pathDisplay: "hidden" });
+    expect(hidden.querySelector(".export-title")?.textContent).toBe(
+      "See https://example.com/Users/alice/project/a.ts and [path]",
+    );
   });
 });
 

@@ -1,6 +1,7 @@
 import {
   formatExportCwd,
   sanitizeExportPathSegments,
+  sanitizeExportPathText,
   type PathDisplayMode,
 } from "../utils/image-export-settings";
 
@@ -686,7 +687,10 @@ export function buildExportCard(
     titleRow.className = "export-title-row";
     const heading = document.createElement("h2");
     heading.className = "export-title";
-    heading.textContent = options.hideTitle ? "Assistant response" : meta.title || "Session conversation";
+    const title = meta.title || "Session conversation";
+    heading.textContent = options.hideTitle
+      ? "Assistant response"
+      : sanitizeExportPathText(title, cwd, pathDisplay);
     titleRow.append(heading);
     if (meta.agent) {
       const badge = document.createElement("span");
