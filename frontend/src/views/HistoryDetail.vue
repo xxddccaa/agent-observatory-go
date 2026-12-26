@@ -397,6 +397,7 @@ import {
   copyPngBlob,
   downloadPngBlob,
   renderConversationImage,
+  selectionIntersectsMessageBody,
   type ConversationImageMetadata,
 } from "../markdown/conversation-image";
 import { useImageExportSettings } from "../utils/image-export-settings";
@@ -668,6 +669,8 @@ function currentMessageRange(): { range: Range; startMessage: HTMLElement; endMe
   const endMessage = closestMessage(range.endContainer);
   if (!startMessage || !endMessage) return null;
   if (!root.contains(startMessage) || !root.contains(endMessage)) return null;
+  // Only message bodies are captured, so header-only selections must not look like image selections.
+  if (!selectionIntersectsMessageBody(range, root)) return null;
   return { range, startMessage, endMessage };
 }
 
@@ -724,11 +727,14 @@ function setMessageImageFeedback(id: string, state: "copied" | "saved" | "failed
 
 async function copyMessageAsImage(message: HistoryMessage) {
   if (capturingMessageId.value !== null || imageBusyAction.value !== "" || selectionImageBusy.value) return;
+  const { signal } = sessionRequests;
+  const range = selectionForMessage(message.id);
+  const selected = range !== null;
   if (message.role === "user" && !imageExportSettings.showUserMessages) {
     flashNote(userMessagesHiddenNote());
+    if (selected) clearSelectionBubble();
     return;
   }
-  const { signal } = sessionRequests;
   const element = document.getElementById(`msg-${message.id}`);
   if (!element) {
     flashNote("Message element is not available to capture");
@@ -736,15 +742,13 @@ async function copyMessageAsImage(message: HistoryMessage) {
   }
   capturingMessageId.value = message.id;
   try {
-    const range = selectionForMessage(message.id);
-    const selected = range !== null;
     const captured = range && tabBody.value
       ? buildSelectionMessageElements(range, tabBody.value, {
           showUserMessages: imageExportSettings.showUserMessages,
         })
       : [element];
     if (!captured.length) {
-      flashNote(userMessagesHiddenNote());
+      flashNote("Selection does not include any exportable message text");
       return;
     }
     const rendered = await renderConversationImage(captured, {
@@ -778,8 +782,9 @@ async function copyMessageAsImage(message: HistoryMessage) {
     setMessageImageFeedback(message.id, "failed");
     flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
   } finally {
-    if (!signal.aborted && !unmounted && capturingMessageId.value === message.id) {
-      capturingMessageId.value = null;
+    if (!signal.aborted && !unmounted) {
+      if (capturingMessageId.value === message.id) capturingMessageId.value = null;
+      if (selected) clearSelectionBubble();
     }
   }
 }
@@ -839,6 +844,11 @@ async function copySelectionAsImage(action: "copy" | "download") {
   const range = activeSelectionRangeForExport();
   if (!root || !range) {
     flashNote("Select some message text first");
+    clearSelectionBubble();
+    return;
+  }
+  if (!selectionIntersectsMessageBody(range, root)) {
+    flashNote("Selection does not include any exportable message text");
     clearSelectionBubble();
     return;
   }

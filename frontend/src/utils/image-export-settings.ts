@@ -18,14 +18,23 @@ export const IMAGE_EXPORT_SETTINGS_STORAGE_KEY = "agent-observatory.image-export
 export const HIDDEN_PATH_LABEL = "[path]";
 
 const PATH_DISPLAY_MODES: readonly PathDisplayMode[] = ["relative", "absolute", "hidden"];
-const PATH_SEGMENT_BODY = "[A-Za-z0-9_@+~.-]*[A-Za-z0-9_@+~-]";
 const POSIX_HOME_RE = /^\/(?:Users|home)\/([^/\\]+)(\/.*)?$/;
 const WINDOWS_HOME_RE = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)([\\/].*)?$/i;
-const POSIX_HOME_FOLD = /(^|[^A-Za-z0-9_.\-/\\:])(\/(?:Users|home)\/[^/\\\s"'`<>()\[\]{},;:]+)/g;
-const WINDOWS_HOME_FOLD = /(^|[^A-Za-z0-9_.\-/\\:])([A-Za-z]:[\\/]Users[\\/][^/\\\s"'`<>()\[\]{},;:]+)([\\/])?/gi;
-const HOME_RELATIVE_PATH = /(^|[^A-Za-z0-9_.\-/\\:])(~[\\/][^\s"'`<>()\[\]{},;:]+)/g;
-const POSIX_ABSOLUTE_PATH = new RegExp(`(^|[^A-Za-z0-9_.\\-/\\\\:])((?:\\/${PATH_SEGMENT_BODY})+)`, "g");
-const WINDOWS_DRIVE_PATH = /(^|[^A-Za-z0-9_])([A-Za-z]:[\\/][^\s"'`<>|?*,;:()\[\]{}]+)/g;
+const URL_PATTERN_SOURCE = String.raw`\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\x60]+`;
+const PATH_BOUNDARY = "(^|[^A-Za-z0-9_.\\-/\\\\:])";
+const HIDDEN_SEGMENT = /[^\/\\\s"'`<>()\[\]{},;:]+/.source;
+const HIDDEN_WINDOWS_SEGMENT = /[^\\\/\s"'`<>()\[\]{},;:|?*]+/.source;
+const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*\\/)*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_SEGMENT}(?: ${HIDDEN_WINDOWS_SEGMENT})*[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
+const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*[\\\\/])*${HIDDEN_SEGMENT}\\/?)`;
+const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
+const WINDOWS_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}([A-Za-z]:[\\\\/]Users[\\\\/][^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)([\\\\/])?`;
+
+export interface PathTextEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
 
 function resolveStorage(storage?: Storage | null): Storage | null {
   if (storage !== undefined) return storage;
@@ -65,18 +74,22 @@ export function readImageExportSettings(storage: Storage | null = resolveStorage
 export function writeImageExportSettings(
   settings: ImageExportSettings,
   storage: Storage | null = resolveStorage(),
-): void {
-  if (!storage) return;
+): boolean {
+  if (!storage) return false;
   try {
     storage.setItem(IMAGE_EXPORT_SETTINGS_STORAGE_KEY, JSON.stringify(sanitizeImageExportSettings(settings)));
+    return true;
   } catch {
-    // Storage can be unavailable (private mode or quota); in-memory state still applies.
+    return false;
   }
 }
 
 const settingsState = reactive<ImageExportSettings>(readImageExportSettings());
+let hasUnpersistedSettings = false;
 
 function syncSettingsFromStorage(): void {
+  // In-memory choices stay authoritative after a failed write or reset so a remount cannot revert them.
+  if (hasUnpersistedSettings) return;
   const storage = resolveStorage();
   if (!storage) return;
   try {
@@ -93,19 +106,23 @@ function syncSettingsFromStorage(): void {
 export function updateImageExportSettings(patch: Partial<ImageExportSettings>): ImageExportSettings {
   const next = sanitizeImageExportSettings({ ...settingsState, ...patch });
   Object.assign(settingsState, next);
-  writeImageExportSettings(next);
+  hasUnpersistedSettings = !writeImageExportSettings(next);
   return next;
 }
 
 export function resetImageExportSettings(): void {
   Object.assign(settingsState, { ...DEFAULT_IMAGE_EXPORT_SETTINGS });
   const storage = resolveStorage();
-  if (!storage) return;
-  try {
-    storage.removeItem(IMAGE_EXPORT_SETTINGS_STORAGE_KEY);
-  } catch {
-    // Ignore storage failures; the in-memory defaults are still restored.
+  let cleared = false;
+  if (storage) {
+    try {
+      storage.removeItem(IMAGE_EXPORT_SETTINGS_STORAGE_KEY);
+      cleared = true;
+    } catch {
+      cleared = false;
+    }
   }
+  hasUnpersistedSettings = !cleared;
 }
 
 export function useImageExportSettings() {
@@ -170,64 +187,235 @@ export function formatExportCwd(
   return foldHomePath(normalized) ?? pathBasename(normalized);
 }
 
-function mapNonUrlSegments(text: string, transform: (segment: string) => string): string {
-  const pattern = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
-  let output = "";
+function trimTrailingPunctuation(value: string, end: number): number {
+  let trimmed = end;
+  while (trimmed > 0 && /[.,;:!?]/.test(value[trimmed - 1])) trimmed -= 1;
+  return trimmed;
+}
+
+function collectOutsideUrls(text: string, collect: (segment: string, offset: number) => void): void {
+  const pattern = new RegExp(URL_PATTERN_SOURCE, "gi");
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) output += transform(text.slice(lastIndex, match.index));
-    output += match[0];
+    if (match.index > lastIndex) collect(text.slice(lastIndex, match.index), lastIndex);
     lastIndex = match.index + match[0].length;
   }
-  if (lastIndex < text.length) output += transform(text.slice(lastIndex));
-  return output;
+  if (lastIndex < text.length) collect(text.slice(lastIndex), lastIndex);
 }
 
-function replaceCwdOccurrences(segment: string, cwd: string): string {
-  const flags = /^[A-Za-z]:/.test(cwd) ? "gi" : "g";
-  const pattern = cwdPattern(cwd);
-  const boundary = "(^|[^A-Za-z0-9_.\\-/\\\\:])";
-  const childPattern = new RegExp(
-    `${boundary}(${pattern})[\\\\/](?=[^\\s"'\`<>()\\[\\]{},;:])`,
-    flags,
-  );
-  const basename = pathBasename(cwd);
-  const exactPattern = new RegExp(
-    `${boundary}(${pattern})(?=$|[\\\\/]|[\\s"'\`<>()\\[\\]{},;:])`,
-    flags,
-  );
-  const withChildren = segment.replace(childPattern, (_match, lead: string) => lead);
-  return withChildren.replace(exactPattern, (_match, lead: string) => `${lead}${basename}`);
-}
-
-function relativizeSegment(segment: string, cwd: string): string {
-  let output = cwd ? replaceCwdOccurrences(segment, cwd) : segment;
-  output = output.replace(POSIX_HOME_FOLD, (_match, lead: string) => `${lead}~`);
-  output = output.replace(WINDOWS_HOME_FOLD, (_match, lead: string, _home: string, separator: string | undefined) =>
-    `${lead}${separator ? "~/" : "~"}`,
-  );
-  return output;
-}
-
-function hideCwdInSegment(segment: string, cwd: string): string {
-  const flags = /^[A-Za-z]:/.test(cwd) ? "gi" : "g";
-  const pattern = new RegExp(
-    `(^|[^A-Za-z0-9_.\\-/\\\\:])(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\`<>()\\[\\]{},;:])(?:[\\\\/][^\\s"'\`<>()\\[\\]{},;:]*)?`,
-    flags,
-  );
-  return segment.replace(pattern, (_match, lead: string) => `${lead}${HIDDEN_PATH_LABEL}`);
-}
-
-function hidePathsInSegment(segment: string, cwd: string): string {
-  let output = cwd ? hideCwdInSegment(segment, cwd) : segment;
-  output = output.replace(HOME_RELATIVE_PATH, (_match, lead: string) => `${lead}${HIDDEN_PATH_LABEL}`);
-  output = output.replace(POSIX_ABSOLUTE_PATH, (_match, lead: string) => `${lead}${HIDDEN_PATH_LABEL}`);
-  output = output.replace(WINDOWS_DRIVE_PATH, (_match, lead: string, token: string) => {
-    const trailing = /\.+$/.exec(token)?.[0] ?? "";
-    return `${lead}${HIDDEN_PATH_LABEL}${trailing}`;
+function collectOutsideUrlEdits(
+  text: string,
+  createEdits: (segment: string) => readonly PathTextEdit[],
+): PathTextEdit[] {
+  const edits: PathTextEdit[] = [];
+  collectOutsideUrls(text, (segment, offset) => {
+    for (const edit of createEdits(segment)) {
+      if (edit.end <= edit.start) continue;
+      edits.push({
+        start: offset + edit.start,
+        end: offset + edit.end,
+        replacement: edit.replacement,
+      });
+    }
   });
+  edits.sort((a, b) => a.start - b.start || a.end - b.end);
+  return edits;
+}
+
+function collectRegexEdits(
+  text: string,
+  source: string,
+  flags: string,
+  build: (match: RegExpExecArray, sourceText: string) => PathTextEdit | null,
+): PathTextEdit[] {
+  const pattern = new RegExp(source, flags);
+  const edits: PathTextEdit[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match[0].length === 0) {
+      pattern.lastIndex += 1;
+      continue;
+    }
+    const edit = build(match, text);
+    if (edit && edit.end > edit.start) edits.push(edit);
+  }
+  return edits;
+}
+
+function applyEditsToSegments(segments: readonly string[], edits: readonly PathTextEdit[]): string[] {
+  if (!edits.length) return [...segments];
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  const output: string[] = [];
+  let segmentStart = 0;
+  for (const segment of segments) {
+    const segmentEnd = segmentStart + segment.length;
+    let localCursor = 0;
+    let value = "";
+    for (const edit of sorted) {
+      if (edit.end <= segmentStart) continue;
+      if (edit.start >= segmentEnd) break;
+      const localStart = Math.max(edit.start, segmentStart) - segmentStart;
+      const localEnd = Math.min(edit.end, segmentEnd) - segmentStart;
+      if (localStart > localCursor) value += segment.slice(localCursor, localStart);
+      if (edit.start >= segmentStart && edit.start < segmentEnd) value += edit.replacement;
+      localCursor = Math.max(localCursor, localEnd);
+    }
+    if (localCursor < segment.length) value += segment.slice(localCursor);
+    output.push(value);
+    segmentStart = segmentEnd;
+  }
   return output;
+}
+
+function cwdFlags(cwd: string): string {
+  return /^[A-Za-z]:/.test(cwd) ? "gi" : "g";
+}
+
+function isHiddenQuotedPath(value: string, cwd: string): boolean {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return false;
+  if (value.startsWith("//")) return false;
+  if (value.startsWith("/") && value.length > 1) return true;
+  if (value.startsWith("~/") || value.startsWith("~\\")) return true;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return true;
+  if (!cwd) return false;
+  const windowsCwd = /^[A-Za-z]:/.test(cwd);
+  const candidate = windowsCwd ? value.toLowerCase() : value;
+  const normalizedCwd = windowsCwd ? cwd.toLowerCase() : cwd;
+  return (
+    candidate === normalizedCwd ||
+    candidate.startsWith(`${normalizedCwd}/`) ||
+    candidate.startsWith(`${normalizedCwd}\\`)
+  );
+}
+
+function quotedHiddenEdits(segment: string, cwd: string): PathTextEdit[] {
+  const edits: PathTextEdit[] = [];
+  for (let index = 0; index < segment.length; index += 1) {
+    const quote = segment[index];
+    if (quote !== "\"" && quote !== "'" && quote !== "`") continue;
+    if (quote === "'" && index > 0 && /[A-Za-z0-9]/.test(segment[index - 1])) continue;
+    let close = index + 1;
+    while (close < segment.length && segment[close] !== "\n") {
+      if (segment[close] === quote) {
+        const apostrophe = quote === "'" && /[A-Za-z0-9]/.test(segment[close + 1] ?? "");
+        if (!apostrophe) break;
+      }
+      close += 1;
+    }
+    if (close >= segment.length || segment[close] !== quote) continue;
+    const inner = segment.slice(index + 1, close);
+    const trimmed = inner.trim();
+    if (trimmed && isHiddenQuotedPath(trimmed, cwd)) {
+      const leading = inner.length - inner.trimStart().length;
+      const start = index + 1 + leading;
+      edits.push({ start, end: start + trimmed.length, replacement: HIDDEN_PATH_LABEL });
+    }
+    index = close;
+  }
+  return edits;
+}
+
+function hiddenPatternEdits(segment: string, source: string, flags: string): PathTextEdit[] {
+  return collectRegexEdits(segment, source, flags, (match, sourceText) => {
+    const lead = match[1].length;
+    const start = match.index + lead;
+    const end = trimTrailingPunctuation(sourceText, match.index + match[0].length);
+    if (end <= start) return null;
+    return { start, end, replacement: HIDDEN_PATH_LABEL };
+  });
+}
+
+function hiddenCwdEdits(segment: string, cwd: string): PathTextEdit[] {
+  if (!cwd) return [];
+  const source =
+    `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])` +
+    `(?:[\\\\/](?:${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})*[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
+  return collectRegexEdits(segment, source, cwdFlags(cwd), (match, sourceText) => {
+    const lead = match[1].length;
+    const start = match.index + lead;
+    const end = trimTrailingPunctuation(sourceText, match.index + match[0].length);
+    if (end <= start) return null;
+    return { start, end, replacement: HIDDEN_PATH_LABEL };
+  });
+}
+
+function cwdChildEdits(segment: string, cwd: string): PathTextEdit[] {
+  if (!cwd) return [];
+  const source = `${PATH_BOUNDARY}(${cwdPattern(cwd)})[\\\\/](?=[^\\s"'\\x60<>()\\[\\]{},;:])`;
+  return collectRegexEdits(segment, source, cwdFlags(cwd), (match) => ({
+    start: match.index + match[1].length,
+    end: match.index + match[0].length,
+    replacement: "",
+  }));
+}
+
+function cwdExactEdits(segment: string, cwd: string): PathTextEdit[] {
+  if (!cwd) return [];
+  const source = `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])`;
+  const basename = pathBasename(cwd);
+  return collectRegexEdits(segment, source, cwdFlags(cwd), (match) => ({
+    start: match.index + match[1].length,
+    end: match.index + match[0].length,
+    replacement: basename,
+  }));
+}
+
+function posixHomeFoldEdits(segment: string): PathTextEdit[] {
+  return collectRegexEdits(segment, POSIX_HOME_FOLD_SOURCE, "g", (match) => ({
+    start: match.index + match[1].length,
+    end: match.index + match[0].length,
+    replacement: "~",
+  }));
+}
+
+function windowsHomeFoldEdits(segment: string): PathTextEdit[] {
+  return collectRegexEdits(segment, WINDOWS_HOME_FOLD_SOURCE, "gi", (match) => ({
+    start: match.index + match[1].length,
+    end: match.index + match[0].length,
+    replacement: match[3] ? "~/" : "~",
+  }));
+}
+
+function sanitizeSegments(
+  segments: readonly string[],
+  cwd: string | null | undefined,
+  mode: PathDisplayMode,
+): string[] {
+  if (mode === "absolute" || segments.length === 0) return [...segments];
+  const normalizedCwd = cwd ? stripTrailingSeparators(cwd) : "";
+  let current = [...segments];
+  const runPass = (createEdits: (segment: string) => readonly PathTextEdit[]) => {
+    const text = current.join("");
+    if (!text) return;
+    const edits = collectOutsideUrlEdits(text, createEdits);
+    if (edits.length) current = applyEditsToSegments(current, edits);
+  };
+
+  if (mode === "hidden") {
+    runPass((segment) => quotedHiddenEdits(segment, normalizedCwd));
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_HOME_RELATIVE_SOURCE, "g"));
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_POSIX_PATH_SOURCE, "g"));
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_PATH_SOURCE, "gi"));
+    if (normalizedCwd) runPass((segment) => hiddenCwdEdits(segment, normalizedCwd));
+    return current;
+  }
+
+  if (normalizedCwd) {
+    runPass((segment) => cwdChildEdits(segment, normalizedCwd));
+    runPass((segment) => cwdExactEdits(segment, normalizedCwd));
+  }
+  runPass(posixHomeFoldEdits);
+  runPass(windowsHomeFoldEdits);
+  return current;
+}
+
+export function sanitizeExportPathSegments(
+  segments: readonly string[],
+  cwd: string | null | undefined,
+  mode: PathDisplayMode = "relative",
+): string[] {
+  return sanitizeSegments(segments, cwd, mode);
 }
 
 export function sanitizeExportPathText(
@@ -236,8 +424,5 @@ export function sanitizeExportPathText(
   mode: PathDisplayMode = "relative",
 ): string {
   if (!text || mode === "absolute") return text;
-  const normalizedCwd = cwd ? stripTrailingSeparators(cwd) : "";
-  return mapNonUrlSegments(text, (segment) =>
-    mode === "hidden" ? hidePathsInSegment(segment, normalizedCwd) : relativizeSegment(segment, normalizedCwd),
-  );
+  return sanitizeSegments([text], cwd, mode)[0];
 }

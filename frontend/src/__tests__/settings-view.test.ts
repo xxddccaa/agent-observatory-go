@@ -1,5 +1,5 @@
 import { createApp, nextTick } from "vue";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Settings from "../views/Settings.vue";
 import {
   DEFAULT_IMAGE_EXPORT_SETTINGS,
@@ -32,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (mountedApps.length) {
     const entry = mountedApps.pop()!;
     entry.app.unmount();
@@ -113,5 +114,57 @@ describe("image export settings storage safety", () => {
       showUserMessages: false,
       pathDisplay: "relative",
     });
+  });
+
+  it("keeps unsaved in-memory choices when setItem fails and a component remounts", async () => {
+    localStorage.setItem(
+      IMAGE_EXPORT_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ showModel: true, showUserMessages: true, pathDisplay: "relative" }),
+    );
+    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    });
+
+    const first = useImageExportSettings();
+    first.updateImageExportSettings({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
+    expect(storedSettings()).toEqual({ showModel: true, showUserMessages: true, pathDisplay: "relative" });
+    expect(useImageExportSettings().settings).toEqual({
+      showModel: false,
+      showUserMessages: false,
+      pathDisplay: "hidden",
+    });
+
+    const remounted = await mountSettings();
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="show-model-toggle"]')?.checked).toBe(false);
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="show-user-messages-toggle"]')?.checked).toBe(
+      false,
+    );
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="path-display-hidden"]')?.checked).toBe(true);
+  });
+
+  it("keeps in-memory defaults when removeItem fails and a component remounts", async () => {
+    localStorage.setItem(
+      IMAGE_EXPORT_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ showModel: false, showUserMessages: false, pathDisplay: "hidden" }),
+    );
+    const first = useImageExportSettings();
+    expect(first.settings).toEqual({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
+    vi.spyOn(window.localStorage, "removeItem").mockImplementation(() => {
+      throw new DOMException("remove failed", "SecurityError");
+    });
+
+    first.resetImageExportSettings();
+    expect(first.settings).toEqual(DEFAULT_IMAGE_EXPORT_SETTINGS);
+    expect(storedSettings()).toEqual({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
+    expect(useImageExportSettings().settings).toEqual(DEFAULT_IMAGE_EXPORT_SETTINGS);
+
+    const remounted = await mountSettings();
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="show-model-toggle"]')?.checked).toBe(true);
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="show-user-messages-toggle"]')?.checked).toBe(
+      true,
+    );
+    expect(remounted.root.querySelector<HTMLInputElement>('[data-testid="path-display-relative"]')?.checked).toBe(
+      true,
+    );
   });
 });

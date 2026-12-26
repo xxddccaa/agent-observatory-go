@@ -8,6 +8,7 @@ import {
   renderConversationImage,
   sanitizeMessageClone,
 } from "../markdown/conversation-image";
+import { renderMarkdown } from "../markdown/render";
 import {
   formatExportCwd,
   sanitizeExportPathText,
@@ -313,6 +314,64 @@ describe("image export path sanitization", () => {
     expect(sanitizeExportPathText("1/2 and/or A/B testing", cwd, "hidden")).toBe("1/2 and/or A/B testing");
     expect(sanitizeExportPathText("~/notes.md", cwd, "hidden")).toBe("[path]");
   });
+
+  it("hides quoted, spaced, Windows and Unicode paths without leaking trailing segments", () => {
+    const cwd = "/Users/alice/project";
+    expect(sanitizeExportPathText('Open "/Users/alice/project/My Docs/secret.ts" now', cwd, "hidden")).toBe(
+      'Open "[path]" now',
+    );
+    expect(sanitizeExportPathText('Open "/Users/alice/project/My Docs/secret.ts" now', cwd, "relative")).toBe(
+      'Open "My Docs/secret.ts" now',
+    );
+    expect(sanitizeExportPathText("Open /Users/alice/project/My Docs/secret.ts now", cwd, "hidden")).toBe(
+      "Open [path] now",
+    );
+    expect(sanitizeExportPathText("Open /Users/alice/project/My Docs/secret.ts now", cwd, "relative")).toBe(
+      "Open My Docs/secret.ts now",
+    );
+    expect(
+      sanitizeExportPathText('Open "C:\\Users\\alice\\My Docs\\secret.ts" now', "C:\\Users\\alice\\proj", "hidden"),
+    ).toBe('Open "[path]" now');
+    expect(
+      sanitizeExportPathText("Open C:\\Users\\alice\\My Docs\\secret.ts now", "C:\\Users\\alice\\proj", "hidden"),
+    ).toBe("Open [path] now");
+    expect(
+      sanitizeExportPathText(
+        'Open "C:\\Users\\alice\\My Docs\\secret.ts" now',
+        "C:\\Users\\alice\\My Docs",
+        "relative",
+      ),
+    ).toBe('Open "secret.ts" now');
+    expect(sanitizeExportPathText("Open /Users/alice/work/研发/机密.ts now", cwd, "hidden")).toBe(
+      "Open [path] now",
+    );
+    expect(sanitizeExportPathText("Open /Users/alice/work/研发/机密.ts now", cwd, "relative")).toBe(
+      "Open ~/work/研发/机密.ts now",
+    );
+    expect(sanitizeExportPathText("read /Users/alice/work/研发/机密.ts.", cwd, "hidden")).toBe("read [path].");
+    expect(sanitizeExportPathText("don't hide '/Users/alice/work/研发/机密.ts' now", cwd, "hidden")).toBe(
+      "don't hide '[path]' now",
+    );
+  });
+
+  it("keeps adjacent prose and URLs intact around quoted, spaced and Unicode paths", () => {
+    const cwd = "/Users/alice/project";
+    const url = "https://example.com/Users/alice/project/a.ts?next=/Users/alice/My%20Docs";
+    expect(
+      sanitizeExportPathText(
+        `Open /workspace/demo/a.ts, read "C:\\Users\\alice\\My Docs\\secret.ts", then visit ${url}`,
+        cwd,
+        "hidden",
+      ),
+    ).toBe(`Open [path], read "[path]", then visit ${url}`);
+    expect(
+      sanitizeExportPathText(
+        `See "https://example.com/Users/alice/My%20Docs/a.ts" and /Users/alice/work/研发/机密.ts`,
+        cwd,
+        "hidden",
+      ),
+    ).toBe(`See "https://example.com/Users/alice/My%20Docs/a.ts" and [path]`);
+  });
 });
 
 describe("sanitizeMessageClone path privacy", () => {
@@ -347,6 +406,69 @@ describe("sanitizeMessageClone path privacy", () => {
     expect(sanitizeMessageClone(article).querySelector("code .token")?.textContent).toBe(
       "/workspace/demo/internal/main.go",
     );
+  });
+
+  it("matches paths across real search-highlight marks and leaves highlighted URLs untouched", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        ${renderMarkdown("Open /Users/alice/project/a.ts", "alice")}
+        ${renderMarkdown("See https://example.com/Users/alice/project/a.ts now", "alice")}
+      </div>
+    `;
+    const cwd = "/Users/alice/project";
+    const urlText = "See https://example.com/Users/alice/project/a.ts now";
+    expect(article.querySelectorAll("mark")).toHaveLength(2);
+
+    const relative = sanitizeMessageClone(article, { pathDisplay: "relative", cwd });
+    expect(relative.querySelector("mark")).toBeNull();
+    expect(relative.querySelectorAll("p")[0].textContent).toBe("Open a.ts");
+    expect(relative.querySelectorAll("p")[1].textContent).toBe(urlText);
+    expect(relative.querySelectorAll("p")[1].querySelector("a")?.getAttribute("href")).toBe(
+      "https://example.com/Users/alice/project/a.ts",
+    );
+
+    const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+    expect(hidden.querySelector("mark")).toBeNull();
+    expect(hidden.querySelectorAll("p")[0].textContent).toBe("Open [path]");
+    expect(hidden.querySelectorAll("p")[1].textContent).toBe(urlText);
+    expect(hidden.querySelectorAll("p")[1].querySelector("a")?.getAttribute("href")).toBe(
+      "https://example.com/Users/alice/project/a.ts",
+    );
+  });
+
+  it("matches paths and URLs spanning inline code highlight spans without crossing blocks", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <pre><code><span class="token">/Users/</span><span class="token">alice</span><span class="token">/project/a.ts</span></code></pre>
+        <pre><code><span class="token">https://example.com/Users/</span><span class="token">alice</span><span class="token">/project/a.ts</span></code></pre>
+        <p>/Users/alice/</p>
+        <p>project/a.ts</p>
+      </div>
+    `;
+    const cwd = "/Users/alice/project";
+    const url = "https://example.com/Users/alice/project/a.ts";
+
+    const relative = sanitizeMessageClone(article, { pathDisplay: "relative", cwd });
+    const relativeCodes = relative.querySelectorAll("code");
+    expect(relativeCodes[0].querySelectorAll("span")).toHaveLength(3);
+    expect(relativeCodes[0].textContent).toBe("a.ts");
+    expect(relativeCodes[1].querySelectorAll("span")).toHaveLength(3);
+    expect(relativeCodes[1].textContent).toBe(url);
+    expect(relative.querySelectorAll("p")[0].textContent).toBe("~/");
+    expect(relative.querySelectorAll("p")[1].textContent).toBe("project/a.ts");
+
+    const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+    const hiddenCodes = hidden.querySelectorAll("code");
+    expect(hiddenCodes[0].querySelectorAll("span")).toHaveLength(3);
+    expect(hiddenCodes[0].textContent).toBe("[path]");
+    expect(hiddenCodes[1].querySelectorAll("span")).toHaveLength(3);
+    expect(hiddenCodes[1].textContent).toBe(url);
+    expect(hidden.querySelectorAll("p")[0].textContent).toBe("[path]");
+    expect(hidden.querySelectorAll("p")[1].textContent).toBe("project/a.ts");
   });
 });
 

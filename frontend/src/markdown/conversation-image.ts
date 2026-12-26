@@ -1,6 +1,6 @@
 import {
   formatExportCwd,
-  sanitizeExportPathText,
+  sanitizeExportPathSegments,
   type PathDisplayMode,
 } from "../utils/image-export-settings";
 
@@ -49,6 +49,51 @@ const MAX_WIDTH = 1400;
 const DEFAULT_MAX_HEIGHT = 15000;
 const MAX_CANVAS_AREA = 16_000_000;
 const CARD_PADDING = 20;
+
+const PATH_TEXT_BOUNDARY_TAGS = new Set([
+  "ADDRESS",
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "BR",
+  "CAPTION",
+  "DD",
+  "DETAILS",
+  "DIALOG",
+  "DIV",
+  "DL",
+  "DT",
+  "FIELDSET",
+  "FIGCAPTION",
+  "FIGURE",
+  "FOOTER",
+  "FORM",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "HGROUP",
+  "HR",
+  "LI",
+  "MAIN",
+  "NAV",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "SUMMARY",
+  "TABLE",
+  "TBODY",
+  "TD",
+  "TFOOT",
+  "TH",
+  "THEAD",
+  "TR",
+  "UL",
+]);
 
 const THEME_VARS = [
   "--bg",
@@ -506,6 +551,46 @@ function unwrapElement(element: Element) {
   element.remove();
 }
 
+function sanitizeCloneTextPaths(clone: HTMLElement, cwd: string | null, pathDisplay: PathDisplayMode): void {
+  const runs: Text[][] = [];
+  let currentRun: Text[] = [];
+
+  const flushRun = () => {
+    if (currentRun.length) {
+      runs.push(currentRun);
+      currentRun = [];
+    }
+  };
+
+  const visit = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      if (textNode.nodeValue) currentRun.push(textNode);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+    if (PATH_TEXT_BOUNDARY_TAGS.has(element.tagName.toUpperCase())) {
+      flushRun();
+      for (const child of Array.from(element.childNodes)) visit(child);
+      flushRun();
+      return;
+    }
+    for (const child of Array.from(element.childNodes)) visit(child);
+  };
+
+  for (const child of Array.from(clone.childNodes)) visit(child);
+  flushRun();
+
+  for (const run of runs) {
+    const values = run.map((node) => node.nodeValue ?? "");
+    const sanitized = sanitizeExportPathSegments(values, cwd, pathDisplay);
+    for (let index = 0; index < run.length; index += 1) {
+      if (sanitized[index] !== values[index]) run[index].nodeValue = sanitized[index];
+    }
+  }
+}
+
 export function sanitizeMessageClone(
   source: HTMLElement,
   options?: MessageCloneSanitizeOptions,
@@ -569,15 +654,7 @@ export function sanitizeMessageClone(
 
   const pathDisplay = options?.pathDisplay;
   if (pathDisplay === "relative" || pathDisplay === "hidden") {
-    const cwd = options?.cwd ?? null;
-    const walker = (clone.ownerDocument ?? document).createTreeWalker(clone, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const textNode = node as Text;
-      const value = textNode.nodeValue ?? "";
-      if (!value) continue;
-      const sanitized = sanitizeExportPathText(value, cwd, pathDisplay);
-      if (sanitized !== value) textNode.nodeValue = sanitized;
-    }
+    sanitizeCloneTextPaths(clone, options?.cwd ?? null, pathDisplay);
   }
 
   return clone;
@@ -715,6 +792,20 @@ function messageRole(message: HTMLElement): string {
 
 function messageBody(message: HTMLElement): HTMLElement | null {
   return message.querySelector<HTMLElement>(".message-body") ?? message.querySelector<HTMLElement>("pre");
+}
+
+export function selectionIntersectsMessageBody(
+  selection: Selection | Range,
+  rootContainer: ParentNode,
+): boolean {
+  const range = resolveSelectionRange(selection);
+  if (!range || range.collapsed) return false;
+  for (const message of Array.from(rootContainer.querySelectorAll<HTMLElement>(".message"))) {
+    if (!rangeIntersectsNode(range, message)) continue;
+    const body = messageBody(message);
+    if (body && rangeIntersectsNode(range, body)) return true;
+  }
+  return false;
 }
 
 function buildPartialMessageElement(message: HTMLElement, body: HTMLElement, range: Range): HTMLElement | null {
