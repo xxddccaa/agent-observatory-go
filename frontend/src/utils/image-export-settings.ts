@@ -22,16 +22,19 @@ const POSIX_HOME_RE = /^\/(?:Users|home)\/([^/\\]+)(\/.*)?$/;
 const WINDOWS_HOME_RE = /^[A-Za-z]:[\\/]Users[\\/]([^/\\]+)([\\/].*)?$/i;
 const URL_PATTERN_SOURCE = String.raw`\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\x60]+`;
 const PATH_BOUNDARY = "(^|[^A-Za-z0-9_.\\-/\\\\:])";
-const HIDDEN_SEGMENT = /[^\/\\\s"'`<>()\[\]{},;:|&>]+/.source;
+const HIDDEN_POSIX_CHAR = /[^\/\\\s"'`<>()\[\]{},;:|&>]/.source;
+const HIDDEN_ESCAPED_CHAR = String.raw`\\[^\n]`;
+const HIDDEN_POSIX_SEGMENT = `(?:${HIDDEN_POSIX_CHAR}|${HIDDEN_ESCAPED_CHAR})+`;
 const HIDDEN_WINDOWS_SEGMENT = /[^\\\/\s"'`<>()\[\]{},;:|?*&]+/.source;
 // Unquoted spaces are ambiguous with separate shell arguments, so only join words that look like directory names.
 const HIDDEN_SPACED_WORD = /[A-Z0-9_\u0080-\uFFFF][^\s\/\\"'`<>()\[\]{},;:.|&>]+/.source;
 const HIDDEN_WINDOWS_SPACED_WORD = /[A-Z0-9_\u0080-\uFFFF][^\s\\\/"'`<>()\[\]{},;:.|?*&]+/.source;
-const HIDDEN_DIRECTORY_SEGMENT = `(?:${HIDDEN_SEGMENT}|${HIDDEN_SPACED_WORD}(?: ${HIDDEN_SPACED_WORD})*)`;
+const HIDDEN_DIRECTORY_SEGMENT = `(?:${HIDDEN_POSIX_SEGMENT}|${HIDDEN_SPACED_WORD}(?: ${HIDDEN_SPACED_WORD})*)`;
 const HIDDEN_WINDOWS_DIRECTORY_SEGMENT = `(?:${HIDDEN_WINDOWS_SEGMENT}|${HIDDEN_WINDOWS_SPACED_WORD}(?: ${HIDDEN_WINDOWS_SPACED_WORD})*)`;
-const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
 const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
-const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
+const HIDDEN_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_POSIX_SEGMENT}\\/?`;
 const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
 const WINDOWS_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}([A-Za-z]:[\\\\/]Users[\\\\/][^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)([\\\\/])?`;
 
@@ -333,13 +336,17 @@ function hiddenPatternEdits(segment: string, source: string, flags: string): Pat
 
 function hiddenCwdEdits(segment: string, cwd: string): PathTextEdit[] {
   if (!cwd) return [];
-  const source =
-    `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])` +
-    `(?:[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
+  const source = `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])`;
+  // Windows cwd prefixes compare case-insensitively, while child directory words keep case-sensitive matching.
+  const childPattern = new RegExp(HIDDEN_CWD_CHILD_SOURCE, "y");
   return collectRegexEdits(segment, source, cwdFlags(cwd), (match, sourceText) => {
     const lead = match[1].length;
     const start = match.index + lead;
-    const end = trimTrailingPunctuation(sourceText, match.index + match[0].length);
+    let end = match.index + match[0].length;
+    childPattern.lastIndex = end;
+    const child = childPattern.exec(sourceText);
+    if (child) end += child[0].length;
+    end = trimTrailingPunctuation(sourceText, end);
     if (end <= start) return null;
     return { start, end, replacement: HIDDEN_PATH_LABEL };
   });
@@ -403,7 +410,8 @@ function sanitizeSegments(
     if (normalizedCwd) runPass((segment) => hiddenCwdEdits(segment, normalizedCwd));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_HOME_RELATIVE_SOURCE, "g"));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_POSIX_PATH_SOURCE, "g"));
-    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_PATH_SOURCE, "gi"));
+    // The drive prefix already encodes case-insensitivity, so uppercase-only directory words stay case-sensitive.
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_PATH_SOURCE, "g"));
     return current;
   }
 

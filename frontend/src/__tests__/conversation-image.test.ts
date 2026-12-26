@@ -458,6 +458,55 @@ describe("image export path sanitization", () => {
       "cat [path] | grep main",
     );
   });
+
+  it("treats backslash-escaped spaces as part of POSIX paths with or without cwd", () => {
+    const cwd = "/tmp/app";
+    const path = "/tmp/app/My\\ Docs/secret.ts";
+    expect(sanitizeExportPathText(`cat ${path} | grep main`, cwd, "hidden")).toBe("cat [path] | grep main");
+    expect(sanitizeExportPathText(`cat ${path} | grep main`, null, "hidden")).toBe("cat [path] | grep main");
+    expect(
+      sanitizeExportPathText("cat /tmp/app/my\\ docs/secret.ts | grep main", cwd, "hidden"),
+    ).toBe("cat [path] | grep main");
+    expect(
+      sanitizeExportPathText("cat /tmp/app/MY\\ DOCS/secret.ts | grep main", null, "hidden"),
+    ).toBe("cat [path] | grep main");
+    expect(
+      sanitizeExportPathText("cat /tmp/app/My\\ Very\\ Long\\ Docs/secret.ts && echo done", cwd, "hidden"),
+    ).toBe("cat [path] && echo done");
+    expect(
+      sanitizeExportPathText("cp /tmp/app/My\\ Docs/a.ts src/main.ts && echo done", cwd, "hidden"),
+    ).toBe("cp [path] src/main.ts && echo done");
+    expect(
+      sanitizeExportPathText(
+        "See https://example.com/tmp/app/My%20Docs/a.ts and /tmp/app/My\\ Docs/secret.ts | grep main",
+        cwd,
+        "hidden",
+      ),
+    ).toBe("See https://example.com/tmp/app/My%20Docs/a.ts and [path] | grep main");
+    expect(sanitizeExportPathText(path, cwd, "relative")).toBe("My\\ Docs/secret.ts");
+  });
+
+  it("keeps Windows directory words case-sensitive while cwd prefixes stay case-insensitive", () => {
+    const cwd = "C:\\tmp\\app";
+    expect(
+      sanitizeExportPathText("copy C:\\tmp\\app\\foo src\\main.cs && echo done", cwd, "hidden"),
+    ).toBe("copy [path] src\\main.cs && echo done");
+    expect(
+      sanitizeExportPathText("copy C:\\tmp\\app\\foo src\\main.cs && echo done", null, "hidden"),
+    ).toBe("copy [path] src\\main.cs && echo done");
+    expect(
+      sanitizeExportPathText("Compare C:\\tmp\\app\\foo with src\\main.cs and report.", cwd, "hidden"),
+    ).toBe("Compare [path] with src\\main.cs and report.");
+    expect(
+      sanitizeExportPathText("Compare C:\\tmp\\app\\foo with src\\main.cs and report.", null, "hidden"),
+    ).toBe("Compare [path] with src\\main.cs and report.");
+    expect(
+      sanitizeExportPathText("copy c:\\TMP\\APP\\foo src\\main.cs && echo done", cwd, "hidden"),
+    ).toBe("copy [path] src\\main.cs && echo done");
+    expect(
+      sanitizeExportPathText("copy C:\\tmp\\app\\My Docs\\secret.ts && echo done", cwd, "hidden"),
+    ).toBe("copy [path] && echo done");
+  });
 });
 
 describe("sanitizeMessageClone path privacy", () => {
@@ -520,6 +569,41 @@ describe("sanitizeMessageClone path privacy", () => {
     `;
     const hiddenWindows = sanitizeMessageClone(windows, { pathDisplay: "hidden", cwd: windowsCwd });
     expect(hiddenWindows.querySelector("p")?.textContent).toBe("Open [path]");
+  });
+
+  it("hides escaped-space POSIX paths in message bodies and code blocks with or without cwd", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <p>Run cat /tmp/app/My\\ Docs/secret.ts | grep main</p>
+        <pre><code><span class="token">/tmp/app/My\\</span><span class="token"> Docs/secret.ts</span> | grep main</code></pre>
+      </div>
+    `;
+    for (const cwd of ["/tmp/app", null]) {
+      const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+      expect(hidden.querySelector("p")?.textContent).toBe("Run cat [path] | grep main");
+      expect(hidden.querySelector("pre code")?.textContent).toBe("[path] | grep main");
+      expect(hidden.querySelectorAll("pre code span")).toHaveLength(2);
+    }
+  });
+
+  it("keeps Windows target arguments separate in message bodies with or without cwd", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <p>copy C:\\tmp\\app\\foo src\\main.cs && echo done</p>
+        <pre><code>Compare C:\\tmp\\app\\foo with src\\main.cs and report.</code></pre>
+      </div>
+    `;
+    for (const cwd of ["C:\\tmp\\app", null]) {
+      const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+      expect(hidden.querySelectorAll("p")[0].textContent).toBe("copy [path] src\\main.cs && echo done");
+      expect(hidden.querySelector("pre code")?.textContent).toBe(
+        "Compare [path] with src\\main.cs and report.",
+      );
+    }
   });
 
   it("matches paths across real search-highlight marks and leaves highlighted URLs untouched", () => {
@@ -715,6 +799,28 @@ describe("buildExportCard privacy options", () => {
     });
     expect(windowsCard.querySelector(".export-title")?.textContent).toBe("Open [path]");
     expect(windowsCard.querySelector(".export-header")?.textContent).not.toContain("My Very Long Docs");
+  });
+
+  it("sanitizes escaped-space POSIX and Windows path titles with or without cwd", () => {
+    const escapedTitle = "cat /tmp/app/My\\ Docs/secret.ts | grep main";
+    for (const cwd of ["/tmp/app", null]) {
+      const card = buildExportCard([messageElement()], {
+        metadata: { ...metadata, title: escapedTitle, cwd },
+        pathDisplay: "hidden",
+      });
+      expect(card.querySelector(".export-title")?.textContent).toBe("cat [path] | grep main");
+    }
+
+    const windowsTitle = "copy C:\\tmp\\app\\foo src\\main.cs && echo done";
+    for (const cwd of ["C:\\tmp\\app", null]) {
+      const card = buildExportCard([messageElement()], {
+        metadata: { ...metadata, title: windowsTitle, cwd },
+        pathDisplay: "hidden",
+      });
+      expect(card.querySelector(".export-title")?.textContent).toBe(
+        "copy [path] src\\main.cs && echo done",
+      );
+    }
   });
 });
 
