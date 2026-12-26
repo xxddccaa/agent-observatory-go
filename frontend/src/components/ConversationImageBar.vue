@@ -8,6 +8,21 @@
       <button type="button" class="image-bar__btn" :disabled="selectedCount === 0 || busy" @click="$emit('clear')">
         Clear
       </button>
+      <span class="image-bar__privacy" :title="privacySummary" data-testid="privacy-status">
+        <span class="image-bar__privacy-pill" :data-on="settings.showModel">
+          {{ settings.showModel ? "Model shown" : "Model hidden" }}
+        </span>
+        <span class="image-bar__privacy-pill" :data-on="settings.showUserMessages">
+          {{ settings.showUserMessages ? "Prompts shown" : "Prompts hidden" }}
+        </span>
+        <span class="image-bar__privacy-pill" :data-on="settings.pathDisplay !== 'absolute'">
+          Paths {{ pathDisplayLabel }}
+        </span>
+      </span>
+      <router-link class="image-bar__settings-link" to="/settings">
+        <SettingsIcon :size="13" aria-hidden="true" />
+        Privacy settings
+      </router-link>
     </div>
     <div class="image-bar__right">
       <label class="image-bar__opt">
@@ -58,7 +73,19 @@
 </template>
 
 <script setup lang="ts">
-import { Copy, Download, X } from "@lucide/vue";
+import { computed } from "vue";
+import { Copy, Download, Settings as SettingsIcon, X } from "@lucide/vue";
+import { useImageExportSettings } from "../utils/image-export-settings";
+
+const { settings } = useImageExportSettings();
+
+const pathDisplayLabel = computed(() => settings.pathDisplay);
+const privacySummary = computed(
+  () =>
+    `Model: ${settings.showModel ? "shown" : "hidden"} · User prompts: ${
+      settings.showUserMessages ? "shown" : "hidden"
+    } · Paths: ${settings.pathDisplay}`,
+);
 
 defineProps<{
   selectedCount: number;
@@ -151,5 +178,45 @@ defineEmits<{
   background: var(--accent-weak);
   color: var(--accent-strong);
   font-weight: 600;
+}
+.image-bar__privacy {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.image-bar__privacy-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--fg-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.image-bar__privacy-pill[data-on="true"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent-strong);
+}
+.image-bar__settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 999px;
+  background: var(--accent-weak);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.image-bar__settings-link:hover {
+  border-color: var(--accent);
 }
 </style>

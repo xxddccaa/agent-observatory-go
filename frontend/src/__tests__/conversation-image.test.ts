@@ -1,15 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildExportCard,
+  buildSelectionMessageElements,
   clearInlineFontCache,
   copyPngBlob,
   downloadPngBlob,
   renderConversationImage,
   sanitizeMessageClone,
 } from "../markdown/conversation-image";
+import {
+  formatExportCwd,
+  sanitizeExportPathText,
+} from "../utils/image-export-settings";
 
 afterEach(() => {
   clearInlineFontCache();
   document.body.innerHTML = "";
+  window.getSelection()?.removeAllRanges();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -241,5 +248,289 @@ describe("copyPngBlob and downloadPngBlob", () => {
     vi.advanceTimersByTime(1000);
     expect(revokeUrl).toHaveBeenCalledWith("blob:fake-png");
     vi.useRealTimers();
+  });
+});
+
+describe("image export path sanitization", () => {
+  it("formats header cwd for relative, absolute and hidden modes", () => {
+    expect(formatExportCwd("/workspace/demo", "relative")).toBe("demo");
+    expect(formatExportCwd("/Users/alice/projects/demo", "relative")).toBe("~/projects/demo");
+    expect(formatExportCwd("/home/alice/projects/demo/", "relative")).toBe("~/projects/demo");
+    expect(formatExportCwd("C:\\Users\\alice\\projects\\demo", "relative")).toBe("~/projects/demo");
+    expect(formatExportCwd("/workspace/demo", "absolute")).toBe("/workspace/demo");
+    expect(formatExportCwd("/workspace/demo", "hidden")).toBe("");
+    expect(formatExportCwd(null, "relative")).toBe("");
+    expect(formatExportCwd("", "relative")).toBe("");
+  });
+
+  it("relativizes cwd prefixes and folds host home paths without touching URLs", () => {
+    const cwd = "/workspace/demo";
+    expect(sanitizeExportPathText("Open /workspace/demo/frontend/src/App.vue now", cwd, "relative")).toBe(
+      "Open frontend/src/App.vue now",
+    );
+    expect(sanitizeExportPathText("cwd /workspace/demo", cwd, "relative")).toBe("cwd demo");
+    expect(sanitizeExportPathText("see /Users/alice/notes/todo.md", cwd, "relative")).toBe(
+      "see ~/notes/todo.md",
+    );
+    expect(sanitizeExportPathText("read /home/bob/config.yml", cwd, "relative")).toBe("read ~/config.yml");
+    expect(sanitizeExportPathText("win C:\\Users\\alice\\proj\\main.go", cwd, "relative")).toBe(
+      "win ~/proj\\main.go",
+    );
+    expect(
+      sanitizeExportPathText("win cwd C:\\Users\\alice\\proj\\src\\main.go", "C:\\Users\\alice\\proj", "relative"),
+    ).toBe("win cwd src\\main.go");
+    expect(sanitizeExportPathText("cwd C:\\Users\\alice\\proj", "C:\\Users\\alice\\proj", "relative")).toBe(
+      "cwd proj",
+    );
+    expect(sanitizeExportPathText("/Users/alice/proj/frontend/a.ts", "/Users/alice/proj", "relative")).toBe(
+      "frontend/a.ts",
+    );
+    expect(sanitizeExportPathText("/Users/alice/other/b.ts", "/Users/alice/proj", "relative")).toBe(
+      "~/other/b.ts",
+    );
+    expect(sanitizeExportPathText("https://example.com/Users/alice/proj?file=/workspace/demo/a.ts", cwd, "relative")).toBe(
+      "https://example.com/Users/alice/proj?file=/workspace/demo/a.ts",
+    );
+    expect(sanitizeExportPathText("http://localhost:8080/workspace/demo", cwd, "relative")).toBe(
+      "http://localhost:8080/workspace/demo",
+    );
+    expect(sanitizeExportPathText("Open /workspace/demo/frontend/src/App.vue", cwd, "absolute")).toBe(
+      "Open /workspace/demo/frontend/src/App.vue",
+    );
+  });
+
+  it("hides paths in hidden mode while preserving prose and URLs", () => {
+    const cwd = "/workspace/demo";
+    expect(sanitizeExportPathText("Open /workspace/demo/frontend/src/App.vue now", cwd, "hidden")).toBe(
+      "Open [path] now",
+    );
+    expect(
+      sanitizeExportPathText("read /home/bob/.ssh/config or C:\\Users\\bob\\secret.txt", cwd, "hidden"),
+    ).toBe("read [path] or [path]");
+    expect(
+      sanitizeExportPathText("see https://example.com/workspace/demo/frontend?q=/Users/bob", cwd, "hidden"),
+    ).toBe("see https://example.com/workspace/demo/frontend?q=/Users/bob");
+    expect(sanitizeExportPathText("1/2 and/or A/B testing", cwd, "hidden")).toBe("1/2 and/or A/B testing");
+    expect(sanitizeExportPathText("~/notes.md", cwd, "hidden")).toBe("[path]");
+  });
+});
+
+describe("sanitizeMessageClone path privacy", () => {
+  it("sanitizes text nodes while preserving code highlight spans, DOM structure and URLs", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <p>Open /workspace/demo/frontend/src/App.vue and https://example.com/workspace/demo/docs</p>
+        <pre><code><span class="token">/workspace/demo/internal/main.go</span></code></pre>
+        <p>Home /Users/alice/notes.md</p>
+      </div>
+    `;
+
+    const relative = sanitizeMessageClone(article, { pathDisplay: "relative", cwd: "/workspace/demo" });
+    expect(relative.querySelectorAll("p")[0].textContent).toBe(
+      "Open frontend/src/App.vue and https://example.com/workspace/demo/docs",
+    );
+    expect(relative.querySelector("code .token")?.textContent).toBe("internal/main.go");
+    expect(relative.querySelector("code span.token")).not.toBeNull();
+    expect(relative.querySelectorAll("p")[1].textContent).toBe("Home ~/notes.md");
+
+    const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd: "/workspace/demo" });
+    expect(hidden.querySelectorAll("p")[0].textContent).toBe(
+      "Open [path] and https://example.com/workspace/demo/docs",
+    );
+    expect(hidden.querySelector("code .token")?.textContent).toBe("[path]");
+    expect(hidden.querySelectorAll("p")[1].textContent).toBe("Home [path]");
+
+    const untouched = sanitizeMessageClone(article, { pathDisplay: "absolute", cwd: "/workspace/demo" });
+    expect(untouched.querySelectorAll("p")[0].textContent).toContain("/workspace/demo/frontend/src/App.vue");
+    expect(sanitizeMessageClone(article).querySelector("code .token")?.textContent).toBe(
+      "/workspace/demo/internal/main.go",
+    );
+  });
+});
+
+describe("buildExportCard privacy options", () => {
+  const metadata = {
+    title: "Secret user prompt",
+    agent: "codex",
+    model: "gpt-5-codex",
+    cwd: "/workspace/demo",
+    threadId: "thread-1234567890abcdef",
+    timestamp: "2026-08-27T10:00:00Z",
+  };
+
+  function messageElement() {
+    const msg = document.createElement("article");
+    msg.className = "message";
+    msg.setAttribute("data-role", "assistant");
+    msg.innerHTML = `
+      <header><strong class="role" data-role="assistant">assistant</strong></header>
+      <div class="message-body">
+        <p>Editing /workspace/demo/frontend/src/App.vue</p>
+        <pre><code><span>/workspace/demo/README.md</span></code></pre>
+      </div>
+    `;
+    return msg;
+  }
+
+  it("hides the model, replaces prompt-derived titles, and relativizes header and body paths", () => {
+    const card = buildExportCard([messageElement()], {
+      metadata,
+      showModel: false,
+      hideTitle: true,
+      pathDisplay: "relative",
+    });
+    const headerText = card.querySelector(".export-header")?.textContent ?? "";
+    expect(card.querySelector(".export-title")?.textContent).toBe("Assistant response");
+    expect(headerText).not.toContain("Secret user prompt");
+    expect(headerText).not.toContain("gpt-5-codex");
+    expect(headerText).toContain("demo");
+    expect(headerText).not.toContain("/workspace/demo");
+    const messages = card.querySelector(".export-messages");
+    expect(messages?.textContent).toContain("Editing frontend/src/App.vue");
+    expect(messages?.textContent).not.toContain("/workspace/demo");
+    expect(messages?.querySelector("code span")?.textContent).toBe("README.md");
+  });
+
+  it("omits the header cwd and hides body paths in hidden mode", () => {
+    const card = buildExportCard([messageElement()], {
+      metadata,
+      pathDisplay: "hidden",
+      cwd: "/workspace/demo",
+    });
+    const headerText = card.querySelector(".export-header")?.textContent ?? "";
+    expect(headerText).toContain("Secret user prompt");
+    expect(headerText).not.toContain("/workspace/demo");
+    expect(headerText).not.toMatch(/\bdemo\b/);
+    const messages = card.querySelector(".export-messages");
+    expect(messages?.textContent).not.toContain("frontend/src/App.vue");
+    expect(messages?.textContent).toContain("[path]");
+  });
+});
+
+describe("buildSelectionMessageElements", () => {
+  function fixture() {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <article class="message" id="msg-user-1" data-role="user">
+        <header><strong class="role" data-role="user">user</strong></header>
+        <div class="message-body"><p>User asks about <strong>alpha beta</strong> details</p></div>
+      </article>
+      <article class="message" id="msg-assistant-1" data-role="assistant">
+        <header><strong class="role" data-role="assistant">assistant</strong></header>
+        <div class="message-body">
+          <pre><code class="language-go"><span class="tok">const value = 42;</span></code></pre>
+          <ul><li>first item</li><li>second item</li></ul>
+          <blockquote><p>quoted text</p></blockquote>
+          <table><tbody><tr><td>cell A</td><td>cell B</td></tr></tbody></table>
+        </div>
+      </article>
+      <article class="message" id="msg-plain-1" data-role="tool">
+        <header><strong class="role" data-role="tool">tool</strong></header>
+        <pre>plain text output</pre>
+      </article>
+    `;
+    document.body.append(root);
+    return root;
+  }
+
+  function selectText(startNode: Node, startOffset: number, endNode: Node, endOffset: number): Selection {
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return selection;
+  }
+
+  it("captures partial plain-text <pre> selections in a synthetic message", () => {
+    const root = fixture();
+    const plain = root.querySelector("#msg-plain-1")!;
+    const text = plain.querySelector("pre")!.firstChild!;
+    const selection = selectText(text, 6, text, 10);
+    const elements = buildSelectionMessageElements(selection, root);
+    expect(elements).toHaveLength(1);
+    expect(elements[0].getAttribute("data-role")).toBe("tool");
+    expect(elements[0].querySelector(".role")?.textContent).toBe("tool");
+    expect(elements[0].querySelector("pre")?.textContent).toBe("text");
+    expect(elements[0].querySelector(".message-body")).toBeNull();
+  });
+
+  it("restores <pre><code> wrappers and highlight spans for code selections", () => {
+    const root = fixture();
+    const assistant = root.querySelector("#msg-assistant-1")!;
+    const codeText = assistant.querySelector(".tok")!.firstChild!;
+    const selection = selectText(codeText, 6, codeText, 11);
+    const elements = buildSelectionMessageElements(selection, root);
+    expect(elements).toHaveLength(1);
+    expect(elements[0].getAttribute("data-role")).toBe("assistant");
+    expect(elements[0].querySelector(".message-body")).not.toBeNull();
+    expect(elements[0].querySelector("pre code.language-go span.tok")?.textContent).toBe("value");
+  });
+
+  it("restores <li> wrappers for single and multi-item list selections", () => {
+    const root = fixture();
+    const assistant = root.querySelector("#msg-assistant-1")!;
+    const items = assistant.querySelectorAll("li");
+    const single = selectText(items[0].firstChild!, 6, items[0].firstChild!, 10);
+    const singleElements = buildSelectionMessageElements(single, root);
+    expect(singleElements).toHaveLength(1);
+    expect(singleElements[0].querySelector("ul li")?.textContent).toBe("item");
+
+    const multi = selectText(items[0].firstChild!, 0, items[1].firstChild!, 6);
+    const multiElements = buildSelectionMessageElements(multi, root);
+    expect(multiElements).toHaveLength(1);
+    const listItems = [...multiElements[0].querySelectorAll("li")].map((item) => item.textContent);
+    expect(listItems).toEqual(["first item", "second"]);
+    expect(multiElements[0].querySelector("ul")).not.toBeNull();
+  });
+
+  it("restores <blockquote> and <table> wrappers for nested selections", () => {
+    const root = fixture();
+    const assistant = root.querySelector("#msg-assistant-1")!;
+    const quoteText = assistant.querySelector("blockquote p")!.firstChild!;
+    const blockquoteSelection = selectText(quoteText, 0, quoteText, 6);
+    const blockquoteElements = buildSelectionMessageElements(blockquoteSelection, root);
+    expect(blockquoteElements).toHaveLength(1);
+    expect(blockquoteElements[0].querySelector("blockquote p")?.textContent).toBe("quoted");
+
+    const cells = assistant.querySelectorAll("td");
+    const singleCell = selectText(cells[0].firstChild!, 0, cells[0].firstChild!, 4);
+    const singleCellElements = buildSelectionMessageElements(singleCell, root);
+    expect(singleCellElements).toHaveLength(1);
+    expect(singleCellElements[0].querySelector("table tbody tr td")?.textContent).toBe("cell");
+
+    const multiCell = selectText(cells[0].firstChild!, 0, cells[1].firstChild!, 4);
+    const multiCellElements = buildSelectionMessageElements(multiCell, root);
+    expect(multiCellElements).toHaveLength(1);
+    expect([...multiCellElements[0].querySelectorAll("table td")].map((cell) => cell.textContent)).toEqual([
+      "cell A",
+      "cell",
+    ]);
+  });
+
+  it("filters user message fragments across a multi-message selection when user prompts are hidden", () => {
+    const root = fixture();
+    const user = root.querySelector("#msg-user-1")!;
+    const assistant = root.querySelector("#msg-assistant-1")!;
+    const userText = user.querySelector("strong:not(.role)")!.firstChild!;
+    const assistantText = assistant.querySelector(".tok")!.firstChild!;
+    const selection = selectText(userText, 0, assistantText, 5);
+
+    const all = buildSelectionMessageElements(selection, root);
+    expect(all.map((element) => element.getAttribute("data-role"))).toEqual(["user", "assistant"]);
+    expect(all[0].textContent).toContain("alpha");
+    expect(all[1].textContent).toContain("const");
+
+    const assistantOnly = buildSelectionMessageElements(selection, root, { showUserMessages: false });
+    expect(assistantOnly).toHaveLength(1);
+    expect(assistantOnly[0].getAttribute("data-role")).toBe("assistant");
+    expect(assistantOnly[0].textContent).toContain("const");
+    expect(assistantOnly[0].textContent).not.toContain("alpha");
+
+    const userOnly = selectText(userText, 0, userText, 5);
+    expect(buildSelectionMessageElements(userOnly, root, { showUserMessages: false })).toEqual([]);
   });
 });
