@@ -519,6 +519,24 @@ describe("image export path sanitization", () => {
     expect(sanitizeExportPathText("copy C:\\tmp\\app\\src\\", cwd, "hidden")).toBe("copy [path]");
     expect(sanitizeExportPathText("copy C:\\tmp\\app\\src\\main.cs", cwd, "hidden")).toBe("copy [path]");
   });
+
+  it("uses Windows rules for backslash home-relative paths and escapes POSIX home paths", () => {
+    const windowsCwd = "C:\\tmp\\app";
+    const spacedTarget = "Copy-Item ~\\src\\ D:\\Users\\alice\\secret.txt";
+    const targetArg = "Copy-Item ~\\src\\ target.txt";
+    for (const cwd of [windowsCwd, null]) {
+      expect(sanitizeExportPathText(spacedTarget, cwd, "hidden")).toBe("Copy-Item [path] [path]");
+      expect(sanitizeExportPathText(targetArg, cwd, "hidden")).toBe("Copy-Item [path] target.txt");
+    }
+    expect(
+      sanitizeExportPathText("Copy-Item ~\\My Docs\\secret.txt D:\\dest\\out.txt", windowsCwd, "hidden"),
+    ).toBe("Copy-Item [path] [path]");
+    for (const cwd of ["/tmp/app", null]) {
+      expect(sanitizeExportPathText("cp ~/My\\ Docs/secret.ts /tmp/target.ts", cwd, "hidden")).toBe(
+        "cp [path] [path]",
+      );
+    }
+  });
 });
 
 describe("sanitizeMessageClone path privacy", () => {
@@ -631,6 +649,22 @@ describe("sanitizeMessageClone path privacy", () => {
       const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
       expect(hidden.querySelector("p")?.textContent).toBe("copy [path] [path]");
       expect(hidden.querySelector("pre code")?.textContent).toBe("copy [path] target.txt");
+    }
+  });
+
+  it("hides backslash home-relative Windows children without swallowing following arguments", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <p>Copy-Item ~\\src\\ D:\\Users\\alice\\secret.txt</p>
+        <pre><code>Copy-Item ~\\src\\ target.txt</code></pre>
+      </div>
+    `;
+    for (const cwd of ["C:\\tmp\\app", null]) {
+      const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+      expect(hidden.querySelector("p")?.textContent).toBe("Copy-Item [path] [path]");
+      expect(hidden.querySelector("pre code")?.textContent).toBe("Copy-Item [path] target.txt");
     }
   });
 
@@ -848,6 +882,17 @@ describe("buildExportCard privacy options", () => {
       expect(card.querySelector(".export-title")?.textContent).toBe(
         "copy [path] src\\main.cs && echo done",
       );
+    }
+  });
+
+  it("sanitizes backslash home-relative Windows path titles with or without cwd", () => {
+    const title = "Copy-Item ~\\src\\ D:\\Users\\alice\\secret.txt";
+    for (const cwd of ["C:\\tmp\\app", null]) {
+      const card = buildExportCard([messageElement()], {
+        metadata: { ...metadata, title, cwd },
+        pathDisplay: "hidden",
+      });
+      expect(card.querySelector(".export-title")?.textContent).toBe("Copy-Item [path] [path]");
     }
   });
 });

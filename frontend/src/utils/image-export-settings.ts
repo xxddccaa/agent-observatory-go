@@ -33,7 +33,8 @@ const HIDDEN_DIRECTORY_SEGMENT = `(?:${HIDDEN_POSIX_SEGMENT}|${HIDDEN_SPACED_WOR
 const HIDDEN_WINDOWS_DIRECTORY_SEGMENT = `(?:${HIDDEN_WINDOWS_SEGMENT}|${HIDDEN_WINDOWS_SPACED_WORD}(?: ${HIDDEN_WINDOWS_SPACED_WORD})*)`;
 const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
 const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
-const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
+const HIDDEN_POSIX_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
+const HIDDEN_WINDOWS_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
 const HIDDEN_POSIX_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_POSIX_SEGMENT}\\/?`;
 const HIDDEN_WINDOWS_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?`;
 const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
@@ -415,7 +416,9 @@ function sanitizeSegments(
     runPass((segment) => quotedHiddenEdits(segment, normalizedCwd));
     // Known cwd prefixes can contain multiple spaces, so match them before generic patterns split the path.
     if (normalizedCwd) runPass((segment) => hiddenCwdEdits(segment, normalizedCwd));
-    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_HOME_RELATIVE_SOURCE, "g"));
+    // POSIX `~/` paths can escape spaces, while Windows `~\` paths treat the backslash as a separator.
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_POSIX_HOME_RELATIVE_SOURCE, "g"));
+    runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_HOME_RELATIVE_SOURCE, "g"));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_POSIX_PATH_SOURCE, "g"));
     // The drive prefix already encodes case-insensitivity, so uppercase-only directory words stay case-sensitive.
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_PATH_SOURCE, "g"));
