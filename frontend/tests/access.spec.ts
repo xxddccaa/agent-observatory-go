@@ -10,12 +10,21 @@ test("the dashboard opens directly, without a login page", async ({ page }) => {
   }
 });
 
-test("account pages no longer exist", async ({ page }) => {
-  for (const path of ["/login", "/settings"]) {
-    await page.goto(path);
-    await expect(page).toHaveURL(new RegExp(`${path}$`));
-    await expect(page.getByRole("heading", { name: /not found/i })).toBeVisible();
+test("the login page no longer exists", async ({ page }) => {
+  await page.goto("/login");
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByRole("heading", { name: /not found/i })).toBeVisible();
+});
+
+test("settings shows local image export preferences without account controls", async ({ page }) => {
+  await page.goto("/settings");
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Image Export Privacy" })).toBeVisible();
+  for (const label of ["Show model in exported images", "Show user prompts", "Path display mode"]) {
+    await expect(page.getByText(label, { exact: true }).first()).toBeVisible();
   }
+  await expect(page.getByRole("button", { name: /sign out|log in|log out/i })).toHaveCount(0);
 });
 
 test("cross-origin writes and foreign hosts are refused", async ({ request }) => {

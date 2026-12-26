@@ -8,6 +8,7 @@ const Projects = () => import("../views/Projects.vue");
 const ProjectDetail = () => import("../views/ProjectDetail.vue");
 const Guide = () => import("../views/Guide.vue");
 const System = () => import("../views/System.vue");
+const Settings = () => import("../views/Settings.vue");
 const NotFound = () => import("../views/NotFound.vue");
 
 const routes: RouteRecordRaw[] = [
@@ -51,6 +52,12 @@ const routes: RouteRecordRaw[] = [
     name: "system",
     component: System,
     meta: { title: "System" },
+  },
+  {
+    path: "/settings",
+    name: "settings",
+    component: Settings,
+    meta: { title: "Settings" },
   },
   {
     path: "/:pathMatch(.*)*",

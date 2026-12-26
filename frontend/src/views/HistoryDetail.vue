@@ -188,9 +188,10 @@
               <button
                 type="button"
                 class="copy copy-image-btn"
-                title="Copy message as PNG image"
-                aria-label="Copy message as image"
-                :disabled="capturingMessageId !== null || imageBusyAction !== ''"
+                :title="messageImageTitle(m.id)"
+                :aria-label="messageImageAriaLabel(m.id)"
+                :disabled="capturingMessageId !== null || imageBusyAction !== '' || selectionImageBusy"
+                @mousedown.prevent
                 @click="copyMessageAsImage(m)"
               >
                 {{ messageImageLabel(m.id) }}
@@ -298,6 +299,34 @@
         <div v-if="diffs.length === 0" class="empty">No file-mutating tool calls (patches) indexed.</div>
       </template>
     </section>
+    <div
+      v-if="selectionBubble"
+      class="selection-bubble"
+      role="toolbar"
+      aria-label="Export selected text as image"
+      data-testid="selection-bubble"
+      :style="{ top: `${selectionBubble.top}px`, left: `${selectionBubble.left}px` }"
+      @mousedown.prevent
+    >
+      <button
+        type="button"
+        class="selection-bubble__btn selection-bubble__btn--primary"
+        :disabled="selectionImageBusy || imageBusyAction !== '' || capturingMessageId !== null"
+        @mousedown.prevent
+        @click="copySelectionAsImage('copy')"
+      >
+        <Copy :size="12" aria-hidden="true" /> Copy selection PNG
+      </button>
+      <button
+        type="button"
+        class="selection-bubble__btn"
+        :disabled="selectionImageBusy || imageBusyAction !== '' || capturingMessageId !== null"
+        @mousedown.prevent
+        @click="copySelectionAsImage('download')"
+      >
+        <Download :size="12" aria-hidden="true" /> Download PNG
+      </button>
+    </div>
     <div class="live-controls">
       <span v-if="refreshFailed" class="live-status" role="status">更新失败，正在自动重试</span>
       <button v-if="hasNewContent" type="button" class="live-jump" @click="scrollToBoundary('bottom')">
@@ -324,6 +353,7 @@ import {
   ArrowDown,
   ArrowUp,
   Copy,
+  Download,
   FileDiff,
   Image as ImageIcon,
   ListTree,
@@ -363,11 +393,14 @@ import { renderMarkdown } from "../markdown/render";
 import { enhanceMermaidBlock } from "../markdown/mermaid";
 import { enhanceCodeBlocks } from "../markdown/code-blocks";
 import {
+  buildSelectionMessageElements,
   copyPngBlob,
   downloadPngBlob,
   renderConversationImage,
+  selectionIntersectsMessageBody,
   type ConversationImageMetadata,
 } from "../markdown/conversation-image";
+import { useImageExportSettings } from "../utils/image-export-settings";
 import {
   createSessionMarkdownRenderer,
   type SessionMarkdownRenderer,
@@ -415,6 +448,11 @@ const imageBusyAction = ref<"" | "copy" | "download">("");
 const capturingMessageId = ref<string | null>(null);
 const messageImageState = ref<Record<string, "copied" | "saved" | "failed">>({});
 const messageImageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const selectionBubble = ref<{ top: number; left: number } | null>(null);
+const selectionTargetMessageId = ref<string | null>(null);
+const selectionImageBusy = ref(false);
+let activeSelectionRange: Range | null = null;
+const { settings: imageExportSettings } = useImageExportSettings();
 
 const hasReadableTitle = computed(() => {
   if (!meta.value) return false;
@@ -582,7 +620,101 @@ function messageImageLabel(id: string): string {
   if (state === "copied") return "Copied";
   if (state === "saved") return "Saved PNG";
   if (state === "failed") return "Failed";
-  return "Image";
+  return selectionTargetMessageId.value === id ? "Image (selection)" : "Image";
+}
+
+function messageImageTitle(id: string): string {
+  return selectionTargetMessageId.value === id ? "Copy selection as PNG image" : "Copy message as PNG image";
+}
+
+function messageImageAriaLabel(id: string): string {
+  return selectionTargetMessageId.value === id ? "Copy selection as image" : "Copy message as image";
+}
+
+function privacyOptions() {
+  return {
+    showModel: imageExportSettings.showModel,
+    hideTitle: !imageExportSettings.showUserMessages,
+    pathDisplay: imageExportSettings.pathDisplay,
+    cwd: meta.value?.cwd ?? null,
+  };
+}
+
+function userMessagesHiddenNote(filteredCount = 0): string {
+  if (filteredCount > 0) {
+    return `${filteredCount} user message${filteredCount === 1 ? "" : "s"} hidden by image export settings — enable Show user prompts in Settings (/settings)`;
+  }
+  return "User messages are hidden by image export settings — enable Show user prompts in Settings (/settings)";
+}
+
+function closestMessage(node: Node | null): HTMLElement | null {
+  if (!node) return null;
+  const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  return element?.closest<HTMLElement>(".message") ?? null;
+}
+
+function messageIdFromElement(element: HTMLElement): string | null {
+  return element.id.startsWith("msg-") ? element.id.slice(4) : null;
+}
+
+function currentMessageRange(): { range: Range; startMessage: HTMLElement; endMessage: HTMLElement } | null {
+  const root = tabBody.value;
+  if (!root || tab.value !== "conversation") return null;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  if (range.collapsed || !selection.toString().trim()) return null;
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  const startMessage = closestMessage(range.startContainer);
+  const endMessage = closestMessage(range.endContainer);
+  if (!startMessage || !endMessage) return null;
+  if (!root.contains(startMessage) || !root.contains(endMessage)) return null;
+  // Only message bodies are captured, so header-only selections must not look like image selections.
+  if (!selectionIntersectsMessageBody(range, root)) return null;
+  return { range, startMessage, endMessage };
+}
+
+function hideSelectionBubble() {
+  // Closing the bubble must not discard the live browser selection or its message target.
+  selectionBubble.value = null;
+}
+
+function clearSelectionState() {
+  selectionBubble.value = null;
+  selectionTargetMessageId.value = null;
+  activeSelectionRange = null;
+}
+
+function updateSelectionBubble() {
+  const info = currentMessageRange();
+  if (!info) {
+    clearSelectionState();
+    return;
+  }
+  activeSelectionRange = info.range.cloneRange();
+  const rect = typeof info.range.getBoundingClientRect === "function"
+    ? info.range.getBoundingClientRect()
+    : { top: 0, left: 0, width: 0, height: 0 };
+  selectionBubble.value = {
+    top: Math.max(8, rect.top - 46),
+    left: Math.max(12, Math.min(window.innerWidth - 12, rect.left + rect.width / 2)),
+  };
+  selectionTargetMessageId.value =
+    info.startMessage === info.endMessage ? messageIdFromElement(info.startMessage) : null;
+}
+
+function activeSelectionRangeForExport(): Range | null {
+  const live = currentMessageRange();
+  if (live) return live.range;
+  if (activeSelectionRange && tabBody.value?.contains(activeSelectionRange.startContainer)) {
+    return activeSelectionRange.cloneRange();
+  }
+  return null;
+}
+
+function selectionForMessage(messageId: string): Range | null {
+  if (selectionTargetMessageId.value !== messageId) return null;
+  return activeSelectionRangeForExport();
 }
 
 function setMessageImageFeedback(id: string, state: "copied" | "saved" | "failed") {
@@ -599,8 +731,15 @@ function setMessageImageFeedback(id: string, state: "copied" | "saved" | "failed
 }
 
 async function copyMessageAsImage(message: HistoryMessage) {
-  if (capturingMessageId.value !== null || imageBusyAction.value !== "") return;
+  if (capturingMessageId.value !== null || imageBusyAction.value !== "" || selectionImageBusy.value) return;
   const { signal } = sessionRequests;
+  const range = selectionForMessage(message.id);
+  const selected = range !== null;
+  if (message.role === "user" && !imageExportSettings.showUserMessages) {
+    flashNote(userMessagesHiddenNote());
+    if (selected) hideSelectionBubble();
+    return;
+  }
   const element = document.getElementById(`msg-${message.id}`);
   if (!element) {
     flashNote("Message element is not available to capture");
@@ -608,20 +747,34 @@ async function copyMessageAsImage(message: HistoryMessage) {
   }
   capturingMessageId.value = message.id;
   try {
-    const rendered = await renderConversationImage([element], {
+    const captured = range && tabBody.value
+      ? buildSelectionMessageElements(range, tabBody.value, {
+          showUserMessages: imageExportSettings.showUserMessages,
+        })
+      : [element];
+    if (!captured.length) {
+      flashNote("Selection does not include any exportable message text");
+      return;
+    }
+    const rendered = await renderConversationImage(captured, {
       width: imageWidth.value,
       includeHeader: true,
       metadata: {
         ...imageMetadata(),
         timestamp: absoluteTime(message.timestamp) || imageMetadata().timestamp,
       },
+      ...privacyOptions(),
     });
     if (signal.aborted || unmounted) return;
     try {
       await copyPngBlob(rendered.blob);
       if (signal.aborted || unmounted) return;
       setMessageImageFeedback(message.id, "copied");
-      flashNote(`Copied message #${message.sequence + 1} as PNG (${rendered.width}×${rendered.height})`);
+      flashNote(
+        selected
+          ? `Copied selection as PNG (${rendered.width}×${rendered.height})`
+          : `Copied message #${message.sequence + 1} as PNG (${rendered.width}×${rendered.height})`,
+      );
     } catch {
       if (signal.aborted || unmounted) return;
       const filename = imageFilename(`msg-${message.sequence + 1}`);
@@ -634,21 +787,26 @@ async function copyMessageAsImage(message: HistoryMessage) {
     setMessageImageFeedback(message.id, "failed");
     flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
   } finally {
-    if (!signal.aborted && !unmounted && capturingMessageId.value === message.id) {
-      capturingMessageId.value = null;
+    if (!signal.aborted && !unmounted) {
+      if (capturingMessageId.value === message.id) capturingMessageId.value = null;
+      if (selected) hideSelectionBubble();
     }
   }
 }
 
 async function exportSelectedAsImage(action: "copy" | "download") {
-  if (imageBusyAction.value !== "" || capturingMessageId.value !== null) return;
+  if (imageBusyAction.value !== "" || capturingMessageId.value !== null || selectionImageBusy.value) return;
   const { signal } = sessionRequests;
-  const elements = visibleMessages.value
-    .filter((message) => selectedMessageIds.value.has(message.id))
+  const selected = visibleMessages.value.filter((message) => selectedMessageIds.value.has(message.id));
+  const exportable = imageExportSettings.showUserMessages
+    ? selected
+    : selected.filter((message) => message.role !== "user");
+  const hiddenUserCount = selected.length - exportable.length;
+  const elements = exportable
     .map((message) => document.getElementById(`msg-${message.id}`))
     .filter((el): el is HTMLElement => el !== null);
   if (!elements.length) {
-    flashNote("Select at least one visible message first");
+    flashNote(hiddenUserCount > 0 ? userMessagesHiddenNote(hiddenUserCount) : "Select at least one visible message first");
     return;
   }
   imageBusyAction.value = action;
@@ -657,28 +815,96 @@ async function exportSelectedAsImage(action: "copy" | "download") {
       width: imageWidth.value,
       includeHeader: imageIncludeHeader.value,
       metadata: imageMetadata(),
+      ...privacyOptions(),
     });
     if (signal.aborted || unmounted) return;
     const filename = imageFilename(`conversation-${elements.length}`);
+    const filteredNote = hiddenUserCount > 0 ? ` · ${hiddenUserCount} user message${hiddenUserCount === 1 ? "" : "s"} filtered` : "";
     if (action === "download") {
       downloadPngBlob(rendered.blob, filename);
-      flashNote(`Downloaded ${filename} (${rendered.width}×${rendered.height})`);
+      flashNote(`Downloaded ${filename} (${rendered.width}×${rendered.height})${filteredNote}`);
       return;
     }
     try {
       await copyPngBlob(rendered.blob);
       if (signal.aborted || unmounted) return;
-      flashNote(`Copied ${elements.length} message${elements.length === 1 ? "" : "s"} as PNG (${rendered.width}×${rendered.height})`);
+      flashNote(`Copied ${elements.length} message${elements.length === 1 ? "" : "s"} as PNG (${rendered.width}×${rendered.height})${filteredNote}`);
     } catch {
       if (signal.aborted || unmounted) return;
       downloadPngBlob(rendered.blob, filename);
-      flashNote(`Image clipboard unavailable — downloaded ${filename}`);
+      flashNote(`Image clipboard unavailable — downloaded ${filename}${filteredNote}`);
     }
   } catch (cause) {
     if (signal.aborted || unmounted) return;
     flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
   } finally {
     if (!signal.aborted && !unmounted) imageBusyAction.value = "";
+  }
+}
+
+async function copySelectionAsImage(action: "copy" | "download") {
+  if (selectionImageBusy.value || imageBusyAction.value !== "" || capturingMessageId.value !== null) return;
+  const { signal } = sessionRequests;
+  const root = tabBody.value;
+  const range = activeSelectionRangeForExport();
+  if (!root || !range) {
+    flashNote("Select some message text first");
+    clearSelectionState();
+    return;
+  }
+  if (!selectionIntersectsMessageBody(range, root)) {
+    flashNote("Selection does not include any exportable message text");
+    clearSelectionState();
+    return;
+  }
+  const showUserMessages = imageExportSettings.showUserMessages;
+  const elements = buildSelectionMessageElements(range, root, { showUserMessages });
+  const allElements = showUserMessages
+    ? elements
+    : buildSelectionMessageElements(range, root, { showUserMessages: true });
+  const hiddenUserCount = allElements.length - elements.length;
+  if (!elements.length) {
+    flashNote(
+      hiddenUserCount > 0
+        ? userMessagesHiddenNote(hiddenUserCount)
+        : "Selection does not include any exportable message text",
+    );
+    hideSelectionBubble();
+    return;
+  }
+  selectionImageBusy.value = true;
+  try {
+    const rendered = await renderConversationImage(elements, {
+      width: imageWidth.value,
+      includeHeader: imageIncludeHeader.value,
+      metadata: imageMetadata(),
+      ...privacyOptions(),
+    });
+    if (signal.aborted || unmounted) return;
+    const filename = imageFilename(elements.length === 1 ? "selection" : `selection-${elements.length}`);
+    const filteredNote = hiddenUserCount > 0 ? ` · ${hiddenUserCount} user message${hiddenUserCount === 1 ? "" : "s"} filtered` : "";
+    if (action === "download") {
+      downloadPngBlob(rendered.blob, filename);
+      flashNote(`Downloaded ${filename} (${rendered.width}×${rendered.height})${filteredNote}`);
+      return;
+    }
+    try {
+      await copyPngBlob(rendered.blob);
+      if (signal.aborted || unmounted) return;
+      flashNote(`Copied selection as PNG (${rendered.width}×${rendered.height})${filteredNote}`);
+    } catch {
+      if (signal.aborted || unmounted) return;
+      downloadPngBlob(rendered.blob, filename);
+      flashNote(`Image clipboard unavailable — downloaded ${filename}${filteredNote}`);
+    }
+  } catch (cause) {
+    if (signal.aborted || unmounted) return;
+    flashNote(cause instanceof Error ? cause.message : "Failed to render conversation image");
+  } finally {
+    if (!signal.aborted && !unmounted) {
+      selectionImageBusy.value = false;
+      hideSelectionBubble();
+    }
   }
 }
 
@@ -1313,6 +1539,9 @@ onMounted(() => {
   window.addEventListener("keydown", onBoundaryKey);
   window.addEventListener("scroll", onPageScroll, { passive: true });
   document.addEventListener("visibilitychange", onVisibilityChange);
+  document.addEventListener("selectionchange", updateSelectionBubble);
+  document.addEventListener("mouseup", updateSelectionBubble);
+  document.addEventListener("keyup", updateSelectionBubble);
   loadSessionRenderer();
   loading.value = true;
   void queueUpdate();
@@ -1334,9 +1563,16 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onBoundaryKey);
   window.removeEventListener("scroll", onPageScroll);
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  document.removeEventListener("selectionchange", updateSelectionBubble);
+  document.removeEventListener("mouseup", updateSelectionBubble);
+  document.removeEventListener("keyup", updateSelectionBubble);
 });
 
 watch([tab, tabBody, visibleMessages, loading, error, highlightTerm, sessionRenderer], enhanceConversationBlocks, { flush: "post" });
+
+watch([tab, visibleMessages], () => {
+  if (!currentMessageRange()) clearSelectionState();
+});
 
 watch(sessionId, () => {
   sessionRequests.abort();
@@ -1381,6 +1617,8 @@ watch(sessionId, () => {
   imageBusyAction.value = "";
   capturingMessageId.value = null;
   messageImageState.value = {};
+  selectionImageBusy.value = false;
+  clearSelectionState();
   void queueUpdate();
   schedulePoll();
 });
@@ -1983,5 +2221,45 @@ mark {
   background: var(--danger-weak);
   color: var(--danger);
   border-color: transparent;
+}
+.selection-bubble {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 95%, var(--accent));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.selection-bubble__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 12px;
+}
+.selection-bubble__btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.selection-bubble__btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.selection-bubble__btn--primary {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: var(--accent-weak);
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 </style>

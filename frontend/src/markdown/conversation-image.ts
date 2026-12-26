@@ -1,3 +1,10 @@
+import {
+  formatExportCwd,
+  sanitizeExportPathSegments,
+  sanitizeExportPathText,
+  type PathDisplayMode,
+} from "../utils/image-export-settings";
+
 export interface ConversationImageMetadata {
   title: string;
   agent?: string | null;
@@ -13,6 +20,21 @@ export interface ConversationImageOptions {
   metadata?: ConversationImageMetadata;
   pixelRatio?: number;
   maxHeight?: number;
+  showModel?: boolean;
+  hideTitle?: boolean;
+  pathDisplay?: PathDisplayMode;
+  cwd?: string | null;
+}
+
+export interface MessageCloneSanitizeOptions {
+  pathDisplay?: PathDisplayMode;
+  cwd?: string | null;
+}
+
+export interface SelectionMessageBuildOptions {
+  showUserMessages?: boolean;
+  pathDisplay?: PathDisplayMode;
+  cwd?: string | null;
 }
 
 export interface RenderedConversationImage {
@@ -28,6 +50,51 @@ const MAX_WIDTH = 1400;
 const DEFAULT_MAX_HEIGHT = 15000;
 const MAX_CANVAS_AREA = 16_000_000;
 const CARD_PADDING = 20;
+
+const PATH_TEXT_BOUNDARY_TAGS = new Set([
+  "ADDRESS",
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "BR",
+  "CAPTION",
+  "DD",
+  "DETAILS",
+  "DIALOG",
+  "DIV",
+  "DL",
+  "DT",
+  "FIELDSET",
+  "FIGCAPTION",
+  "FIGURE",
+  "FOOTER",
+  "FORM",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "HGROUP",
+  "HR",
+  "LI",
+  "MAIN",
+  "NAV",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "SUMMARY",
+  "TABLE",
+  "TBODY",
+  "TD",
+  "TFOOT",
+  "TH",
+  "THEAD",
+  "TR",
+  "UL",
+]);
 
 const THEME_VARS = [
   "--bg",
@@ -485,7 +552,50 @@ function unwrapElement(element: Element) {
   element.remove();
 }
 
-export function sanitizeMessageClone(source: HTMLElement): HTMLElement {
+function sanitizeCloneTextPaths(clone: HTMLElement, cwd: string | null, pathDisplay: PathDisplayMode): void {
+  const runs: Text[][] = [];
+  let currentRun: Text[] = [];
+
+  const flushRun = () => {
+    if (currentRun.length) {
+      runs.push(currentRun);
+      currentRun = [];
+    }
+  };
+
+  const visit = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      if (textNode.nodeValue) currentRun.push(textNode);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+    if (PATH_TEXT_BOUNDARY_TAGS.has(element.tagName.toUpperCase())) {
+      flushRun();
+      for (const child of Array.from(element.childNodes)) visit(child);
+      flushRun();
+      return;
+    }
+    for (const child of Array.from(element.childNodes)) visit(child);
+  };
+
+  for (const child of Array.from(clone.childNodes)) visit(child);
+  flushRun();
+
+  for (const run of runs) {
+    const values = run.map((node) => node.nodeValue ?? "");
+    const sanitized = sanitizeExportPathSegments(values, cwd, pathDisplay);
+    for (let index = 0; index < run.length; index += 1) {
+      if (sanitized[index] !== values[index]) run[index].nodeValue = sanitized[index];
+    }
+  }
+}
+
+export function sanitizeMessageClone(
+  source: HTMLElement,
+  options?: MessageCloneSanitizeOptions,
+): HTMLElement {
   const clone = source.cloneNode(true) as HTMLElement;
   clone.removeAttribute("id");
   clone.classList.remove("flash", "message--selected");
@@ -543,10 +653,15 @@ export function sanitizeMessageClone(source: HTMLElement): HTMLElement {
     }
   }
 
+  const pathDisplay = options?.pathDisplay;
+  if (pathDisplay === "relative" || pathDisplay === "hidden") {
+    sanitizeCloneTextPaths(clone, options?.cwd ?? null, pathDisplay);
+  }
+
   return clone;
 }
 
-function buildExportCard(
+export function buildExportCard(
   messageElements: HTMLElement[],
   options: ConversationImageOptions,
 ): HTMLElement {
@@ -562,6 +677,8 @@ function buildExportCard(
   frame.className = "export-frame";
 
   const meta = options.metadata;
+  const pathDisplay = options.pathDisplay ?? "relative";
+  const cwd = options.cwd ?? meta?.cwd ?? null;
   if (options.includeHeader !== false && meta) {
     const header = document.createElement("div");
     header.className = "export-header";
@@ -570,7 +687,10 @@ function buildExportCard(
     titleRow.className = "export-title-row";
     const heading = document.createElement("h2");
     heading.className = "export-title";
-    heading.textContent = meta.title || "Session conversation";
+    const title = meta.title || "Session conversation";
+    heading.textContent = options.hideTitle
+      ? "Assistant response"
+      : sanitizeExportPathText(title, cwd, pathDisplay);
     titleRow.append(heading);
     if (meta.agent) {
       const badge = document.createElement("span");
@@ -583,9 +703,12 @@ function buildExportCard(
     const metaRow = document.createElement("div");
     metaRow.className = "export-meta";
     const metaItems: { text: string; mono?: boolean }[] = [];
-    if (meta.model) metaItems.push({ text: meta.model });
+    if (meta.model && options.showModel !== false) metaItems.push({ text: meta.model });
     if (meta.timestamp) metaItems.push({ text: meta.timestamp });
-    if (meta.cwd) metaItems.push({ text: meta.cwd, mono: true });
+    if (meta.cwd) {
+      const cwdLabel = formatExportCwd(meta.cwd, pathDisplay);
+      if (cwdLabel) metaItems.push({ text: cwdLabel, mono: true });
+    }
     if (meta.threadId) metaItems.push({ text: meta.threadId.slice(0, 18), mono: true });
     for (const item of metaItems) {
       const span = document.createElement("span");
@@ -600,7 +723,7 @@ function buildExportCard(
   const body = document.createElement("div");
   body.className = "export-messages";
   for (const el of messageElements) {
-    body.append(sanitizeMessageClone(el));
+    body.append(sanitizeMessageClone(el, { pathDisplay, cwd }));
   }
   frame.append(body);
 
@@ -615,6 +738,141 @@ function buildExportCard(
 
   card.append(frame);
   return card;
+}
+
+function resolveSelectionRange(selection: Selection | Range): Range | null {
+  if (typeof Range !== "undefined" && selection instanceof Range) return selection;
+  const domSelection = selection as Selection;
+  if (!domSelection || domSelection.rangeCount === 0) return null;
+  return domSelection.getRangeAt(0);
+}
+
+function rangeIntersectsNode(range: Range, node: Node): boolean {
+  if (range.collapsed) return false;
+  if (typeof range.intersectsNode === "function") return range.intersectsNode(node);
+  const probe = range.cloneRange();
+  probe.selectNode(node);
+  return (
+    range.compareBoundaryPoints(Range.START_TO_END, probe) > 0 &&
+    range.compareBoundaryPoints(Range.END_TO_START, probe) < 0
+  );
+}
+
+function rangeContainsNode(range: Range, node: Node): boolean {
+  const probe = range.cloneRange();
+  probe.selectNode(node);
+  return (
+    range.compareBoundaryPoints(Range.START_TO_START, probe) <= 0 &&
+    range.compareBoundaryPoints(Range.END_TO_END, probe) >= 0
+  );
+}
+
+function wrapSelectionFragment(fragment: DocumentFragment, commonAncestor: Node, body: HTMLElement): Node {
+  const chain: Element[] = [];
+  let current: Element | null =
+    commonAncestor.nodeType === Node.ELEMENT_NODE
+      ? (commonAncestor as Element)
+      : commonAncestor.parentElement;
+  while (current && current !== body && body.contains(current)) {
+    chain.push(current);
+    current = current.parentElement;
+  }
+  let wrapped: Node = fragment;
+  for (const ancestor of chain) {
+    const clone = ancestor.cloneNode(false) as Element;
+    clone.appendChild(wrapped);
+    wrapped = clone;
+  }
+  return wrapped;
+}
+
+function messageRole(message: HTMLElement): string {
+  const explicit = message.getAttribute("data-role");
+  if (explicit) return explicit;
+  const roleEl = message.querySelector(".role");
+  const text = roleEl?.textContent?.trim();
+  return text || "assistant";
+}
+
+function messageBody(message: HTMLElement): HTMLElement | null {
+  return message.querySelector<HTMLElement>(".message-body") ?? message.querySelector<HTMLElement>("pre");
+}
+
+export function selectionIntersectsMessageBody(
+  selection: Selection | Range,
+  rootContainer: ParentNode,
+): boolean {
+  const range = resolveSelectionRange(selection);
+  if (!range || range.collapsed) return false;
+  for (const message of Array.from(rootContainer.querySelectorAll<HTMLElement>(".message"))) {
+    if (!rangeIntersectsNode(range, message)) continue;
+    const body = messageBody(message);
+    if (body && rangeIntersectsNode(range, body)) return true;
+  }
+  return false;
+}
+
+function buildPartialMessageElement(message: HTMLElement, body: HTMLElement, range: Range): HTMLElement | null {
+  const localRange = range.cloneRange();
+  if (!body.contains(localRange.startContainer)) localRange.setStart(body, 0);
+  if (!body.contains(localRange.endContainer)) localRange.setEnd(body, body.childNodes.length);
+  if (localRange.collapsed) return null;
+
+  const fragment = localRange.cloneContents();
+  if (!fragment.textContent?.trim() && fragment.childElementCount === 0) return null;
+  const wrapped = wrapSelectionFragment(fragment, localRange.commonAncestorContainer, body);
+
+  const role = messageRole(message);
+  const synthetic = document.createElement(message.tagName.toLowerCase() === "article" ? "article" : "div");
+  synthetic.className = "message";
+  synthetic.setAttribute("data-role", role);
+
+  const header = document.createElement("header");
+  const roleEl = document.createElement("strong");
+  roleEl.className = "role";
+  roleEl.setAttribute("data-role", role);
+  roleEl.textContent = role;
+  header.append(roleEl);
+  synthetic.append(header);
+
+  if (body.matches(".message-body")) {
+    const bodyClone = document.createElement("div");
+    bodyClone.className = "message-body";
+    bodyClone.append(wrapped);
+    synthetic.append(bodyClone);
+  } else {
+    const pre = document.createElement("pre");
+    pre.append(wrapped);
+    synthetic.append(pre);
+  }
+  return synthetic;
+}
+
+export function buildSelectionMessageElements(
+  selection: Selection | Range,
+  rootContainer: ParentNode,
+  options: SelectionMessageBuildOptions = {},
+): HTMLElement[] {
+  const range = resolveSelectionRange(selection);
+  if (!range || range.collapsed) return [];
+  const showUserMessages = options.showUserMessages !== false;
+  const elements: HTMLElement[] = [];
+
+  for (const message of Array.from(rootContainer.querySelectorAll<HTMLElement>(".message"))) {
+    if (!rangeIntersectsNode(range, message)) continue;
+    const body = messageBody(message);
+    if (!body || !rangeIntersectsNode(range, body)) continue;
+    const role = messageRole(message);
+    if (!showUserMessages && role === "user") continue;
+
+    if (rangeContainsNode(range, message)) {
+      elements.push(message.cloneNode(true) as HTMLElement);
+      continue;
+    }
+    const partial = buildPartialMessageElement(message, body, range);
+    if (partial) elements.push(partial);
+  }
+  return elements;
 }
 
 function loadSvgImage(svgMarkup: string): Promise<HTMLImageElement> {

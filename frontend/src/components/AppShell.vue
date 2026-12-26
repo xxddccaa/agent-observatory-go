@@ -65,6 +65,7 @@ import {
   History,
   FolderKanban,
   ServerCog,
+  Settings as SettingsIcon,
   Telescope,
 } from "@lucide/vue";
 import { getMeta, getReadyHealth, type Meta, type ReadyHealth } from "../api/health";
@@ -86,6 +87,7 @@ const navItems = computed<NavItem[]>(() => [
     { to: "/insights", label: "Insights", icon: ChartNoAxesCombined, match: "insights" },
     { to: "/guide", label: "使用方法", icon: BookOpen, match: "guide" },
     { to: "/system", label: "System", icon: ServerCog, match: "system" },
+    { to: "/settings", label: "Settings", icon: SettingsIcon, match: "settings" },
 ]);
 
 function isActive(item: NavItem): boolean {
