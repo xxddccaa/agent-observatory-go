@@ -26,6 +26,15 @@ function storedSettings() {
   return raw ? JSON.parse(raw) : null;
 }
 
+function storageSpyTarget(method: "setItem" | "removeItem"): Storage {
+  // Node 25 uses setup.ts's plain memoryStorage (own methods), while jsdom's Storage proxy
+  // inherits methods from Storage.prototype, so spies must target whichever object owns them.
+  if (Object.prototype.hasOwnProperty.call(window.localStorage, method)) {
+    return window.localStorage;
+  }
+  return Object.getPrototypeOf(window.localStorage) as Storage;
+}
+
 beforeEach(() => {
   localStorage.clear();
   resetImageExportSettings();
@@ -101,6 +110,43 @@ describe("Settings image export privacy", () => {
 });
 
 describe("image export settings storage safety", () => {
+  it("resolves the object that owns the storage method", () => {
+    const proto = {
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    };
+    const prototypeBacked = Object.create(proto) as Storage;
+    const ownMethods = {
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    } as unknown as Storage;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+
+    try {
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        writable: true,
+        value: prototypeBacked,
+      });
+      expect(storageSpyTarget("setItem")).toBe(proto);
+      expect(storageSpyTarget("removeItem")).toBe(proto);
+
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        writable: true,
+        value: ownMethods,
+      });
+      expect(storageSpyTarget("setItem")).toBe(ownMethods);
+      expect(storageSpyTarget("removeItem")).toBe(ownMethods);
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, "localStorage", originalDescriptor);
+      } else {
+        Reflect.deleteProperty(window, "localStorage");
+      }
+    }
+  });
+
   it("falls back to defaults for corrupt JSON and invalid field values", () => {
     localStorage.setItem(IMAGE_EXPORT_SETTINGS_STORAGE_KEY, "{not-json");
     expect(readImageExportSettings()).toEqual(DEFAULT_IMAGE_EXPORT_SETTINGS);
@@ -121,12 +167,13 @@ describe("image export settings storage safety", () => {
       IMAGE_EXPORT_SETTINGS_STORAGE_KEY,
       JSON.stringify({ showModel: true, showUserMessages: true, pathDisplay: "relative" }),
     );
-    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => {
+    const setItemSpy = vi.spyOn(storageSpyTarget("setItem"), "setItem").mockImplementation(() => {
       throw new DOMException("quota exceeded", "QuotaExceededError");
     });
 
     const first = useImageExportSettings();
     first.updateImageExportSettings({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
     expect(storedSettings()).toEqual({ showModel: true, showUserMessages: true, pathDisplay: "relative" });
     expect(useImageExportSettings().settings).toEqual({
       showModel: false,
@@ -149,11 +196,12 @@ describe("image export settings storage safety", () => {
     );
     const first = useImageExportSettings();
     expect(first.settings).toEqual({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
-    vi.spyOn(window.localStorage, "removeItem").mockImplementation(() => {
+    const removeItemSpy = vi.spyOn(storageSpyTarget("removeItem"), "removeItem").mockImplementation(() => {
       throw new DOMException("remove failed", "SecurityError");
     });
 
     first.resetImageExportSettings();
+    expect(removeItemSpy).toHaveBeenCalledTimes(1);
     expect(first.settings).toEqual(DEFAULT_IMAGE_EXPORT_SETTINGS);
     expect(storedSettings()).toEqual({ showModel: false, showUserMessages: false, pathDisplay: "hidden" });
     expect(useImageExportSettings().settings).toEqual(DEFAULT_IMAGE_EXPORT_SETTINGS);
