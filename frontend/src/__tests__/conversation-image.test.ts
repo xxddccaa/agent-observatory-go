@@ -507,6 +507,18 @@ describe("image export path sanitization", () => {
       sanitizeExportPathText("copy C:\\tmp\\app\\My Docs\\secret.ts && echo done", cwd, "hidden"),
     ).toBe("copy [path] && echo done");
   });
+
+  it("keeps trailing Windows separators inside the cwd child path", () => {
+    const cwd = "C:\\tmp\\app";
+    const spacedTarget = "copy C:\\tmp\\app\\src\\ D:\\dest\\foo";
+    const targetArg = "copy C:\\tmp\\app\\src\\ target.txt";
+    expect(sanitizeExportPathText(spacedTarget, cwd, "hidden")).toBe("copy [path] [path]");
+    expect(sanitizeExportPathText(spacedTarget, null, "hidden")).toBe("copy [path] [path]");
+    expect(sanitizeExportPathText(targetArg, cwd, "hidden")).toBe("copy [path] target.txt");
+    expect(sanitizeExportPathText(targetArg, null, "hidden")).toBe("copy [path] target.txt");
+    expect(sanitizeExportPathText("copy C:\\tmp\\app\\src\\", cwd, "hidden")).toBe("copy [path]");
+    expect(sanitizeExportPathText("copy C:\\tmp\\app\\src\\main.cs", cwd, "hidden")).toBe("copy [path]");
+  });
 });
 
 describe("sanitizeMessageClone path privacy", () => {
@@ -603,6 +615,22 @@ describe("sanitizeMessageClone path privacy", () => {
       expect(hidden.querySelector("pre code")?.textContent).toBe(
         "Compare [path] with src\\main.cs and report.",
       );
+    }
+  });
+
+  it("hides trailing-separator Windows cwd children without swallowing following arguments", () => {
+    const article = document.createElement("article");
+    article.className = "message";
+    article.innerHTML = `
+      <div class="message-body">
+        <p>copy C:\\tmp\\app\\src\\ D:\\dest\\foo</p>
+        <pre><code>copy C:\\tmp\\app\\src\\ target.txt</code></pre>
+      </div>
+    `;
+    for (const cwd of ["C:\\tmp\\app", null]) {
+      const hidden = sanitizeMessageClone(article, { pathDisplay: "hidden", cwd });
+      expect(hidden.querySelector("p")?.textContent).toBe("copy [path] [path]");
+      expect(hidden.querySelector("pre code")?.textContent).toBe("copy [path] target.txt");
     }
   });
 

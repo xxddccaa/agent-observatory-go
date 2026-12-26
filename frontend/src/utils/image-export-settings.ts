@@ -34,7 +34,8 @@ const HIDDEN_WINDOWS_DIRECTORY_SEGMENT = `(?:${HIDDEN_WINDOWS_SEGMENT}|${HIDDEN_
 const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
 const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
 const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_POSIX_SEGMENT}\\/?)`;
-const HIDDEN_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_POSIX_SEGMENT}\\/?`;
+const HIDDEN_POSIX_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_POSIX_SEGMENT}\\/?`;
+const HIDDEN_WINDOWS_CWD_CHILD_SOURCE = `[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?`;
 const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
 const WINDOWS_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}([A-Za-z]:[\\\\/]Users[\\\\/][^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)([\\\\/])?`;
 
@@ -276,8 +277,12 @@ function applyEditsToSegments(segments: readonly string[], edits: readonly PathT
   return output;
 }
 
+function isWindowsPath(value: string): boolean {
+  return /^[A-Za-z]:/.test(value);
+}
+
 function cwdFlags(cwd: string): string {
-  return /^[A-Za-z]:/.test(cwd) ? "gi" : "g";
+  return isWindowsPath(cwd) ? "gi" : "g";
 }
 
 function isHiddenQuotedPath(value: string, cwd: string): boolean {
@@ -287,7 +292,7 @@ function isHiddenQuotedPath(value: string, cwd: string): boolean {
   if (value.startsWith("~/") || value.startsWith("~\\")) return true;
   if (/^[A-Za-z]:[\\/]/.test(value)) return true;
   if (!cwd) return false;
-  const windowsCwd = /^[A-Za-z]:/.test(cwd);
+  const windowsCwd = isWindowsPath(cwd);
   const candidate = windowsCwd ? value.toLowerCase() : value;
   const normalizedCwd = windowsCwd ? cwd.toLowerCase() : cwd;
   return (
@@ -337,8 +342,10 @@ function hiddenPatternEdits(segment: string, source: string, flags: string): Pat
 function hiddenCwdEdits(segment: string, cwd: string): PathTextEdit[] {
   if (!cwd) return [];
   const source = `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])`;
+  // Windows backslashes are separators, while POSIX backslashes can escape spaces inside a child path.
+  const childSource = isWindowsPath(cwd) ? HIDDEN_WINDOWS_CWD_CHILD_SOURCE : HIDDEN_POSIX_CWD_CHILD_SOURCE;
   // Windows cwd prefixes compare case-insensitively, while child directory words keep case-sensitive matching.
-  const childPattern = new RegExp(HIDDEN_CWD_CHILD_SOURCE, "y");
+  const childPattern = new RegExp(childSource, "y");
   return collectRegexEdits(segment, source, cwdFlags(cwd), (match, sourceText) => {
     const lead = match[1].length;
     const start = match.index + lead;
