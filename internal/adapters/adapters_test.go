@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -24,6 +25,151 @@ func assignFakeEventIDs(events []model.AgentEvent) []model.AgentEvent {
 		}
 	}
 	return out
+}
+
+type storedToolCall struct {
+	callID        string
+	toolName      string
+	outputText    string
+	hasOutputText bool
+	status        string
+}
+
+func openTestStore(t *testing.T) (*storage.Store, context.Context) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("storage.Open() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("store.Close() error = %v", err)
+		}
+	})
+	return store, ctx
+}
+
+func persistProjectedSession(
+	t *testing.T,
+	ctx context.Context,
+	store *storage.Store,
+	sess model.AgentSession,
+	events []model.AgentEvent,
+	project func([]model.AgentEvent) (model.AgentSession, model.SessionProjection, error),
+) (model.AgentSession, model.SessionProjection, model.SessionProjection) {
+	t.Helper()
+	var (
+		firstSess  model.AgentSession
+		firstProj  model.SessionProjection
+		secondProj model.SessionProjection
+	)
+	if err := store.WithWriterTx(ctx, func(tx *sql.Tx) error {
+		if err := store.UpsertSessionTx(ctx, tx, sess); err != nil {
+			return err
+		}
+		ids, err := store.InsertEventsTx(ctx, tx, sess.ID, events)
+		if err != nil {
+			return err
+		}
+		for i := range events {
+			events[i].ID = ids[i]
+		}
+		firstSess, firstProj, err = project(events)
+		if err != nil {
+			return err
+		}
+		_, secondProj, err = project(events)
+		if err != nil {
+			return err
+		}
+		if err := store.UpsertSessionTx(ctx, tx, firstSess); err != nil {
+			return err
+		}
+		return store.ReplaceSessionProjectionTx(ctx, tx, firstSess.ID, firstProj)
+	}); err != nil {
+		t.Fatalf("persist projected session: %v", err)
+	}
+	return firstSess, firstProj, secondProj
+}
+
+func readStoredToolCalls(t *testing.T, ctx context.Context, store *storage.Store, sessionID string) map[string]storedToolCall {
+	t.Helper()
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT call_id, tool_name, output_text, status
+		FROM tool_calls
+		WHERE agent_session_id = ?
+	`, sessionID)
+	if err != nil {
+		t.Fatalf("query stored tool_calls: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	stored := make(map[string]storedToolCall)
+	for rows.Next() {
+		var tc storedToolCall
+		var outputText sql.NullString
+		if err := rows.Scan(&tc.callID, &tc.toolName, &outputText, &tc.status); err != nil {
+			t.Fatalf("scan stored tool_call: %v", err)
+		}
+		tc.hasOutputText = outputText.Valid
+		tc.outputText = outputText.String
+		if _, exists := stored[tc.callID]; exists {
+			t.Fatalf("duplicate stored tool_call call_id %q", tc.callID)
+		}
+		stored[tc.callID] = tc
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate stored tool_calls: %v", err)
+	}
+	return stored
+}
+
+func normalizedToolCalls(tools []model.ToolCall) []model.ToolCall {
+	out := make([]model.ToolCall, len(tools))
+	copy(out, tools)
+	for i := range out {
+		out[i].CreatedAt = ""
+	}
+	return out
+}
+
+func assertToolCalls(t *testing.T, tools []model.ToolCall, want []storedToolCall) {
+	t.Helper()
+	if len(tools) != len(want) {
+		t.Fatalf("ToolCalls len = %d, want %d: %+v", len(tools), len(want), tools)
+	}
+	seen := make(map[string]struct{}, len(tools))
+	for i, w := range want {
+		tc := tools[i]
+		if _, exists := seen[tc.CallID]; exists {
+			t.Fatalf("duplicate Project CallID %q", tc.CallID)
+		}
+		seen[tc.CallID] = struct{}{}
+		hasOutputText := tc.OutputText != nil
+		gotOutput := ""
+		if hasOutputText {
+			gotOutput = *tc.OutputText
+		}
+		if tc.CallID != w.callID || tc.ToolName != w.toolName || tc.Status != w.status || hasOutputText != w.hasOutputText || gotOutput != w.outputText {
+			t.Fatalf("ToolCalls[%d] = {call_id:%q name:%q status:%q output:%q has_output:%v}, want {call_id:%q name:%q status:%q output:%q has_output:%v}", i, tc.CallID, tc.ToolName, tc.Status, gotOutput, hasOutputText, w.callID, w.toolName, w.status, w.outputText, w.hasOutputText)
+		}
+	}
+}
+
+func assertStoredToolCalls(t *testing.T, stored map[string]storedToolCall, want []storedToolCall) {
+	t.Helper()
+	if len(stored) != len(want) {
+		t.Fatalf("stored tool_calls len = %d, want %d: %+v", len(stored), len(want), stored)
+	}
+	for _, w := range want {
+		got, exists := stored[w.callID]
+		if !exists {
+			t.Fatalf("stored tool_calls missing call_id %q: %+v", w.callID, stored)
+		}
+		if got != w {
+			t.Fatalf("stored tool_call %q = %+v, want %+v", w.callID, got, w)
+		}
+	}
 }
 
 func TestJSONLBoundedStreamingOversizedInvalidUTF8AndNUL(t *testing.T) {
@@ -230,6 +376,49 @@ func TestClaudeAdapterDiscoverSubagentTokensAndToolPairing(t *testing.T) {
 	}
 }
 
+func TestClaudeAdapterProjectDeduplicatesToolUseCallIDs(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "proj-a")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"thr-dup","cwd":"/repo/app","timestamp":"2026-11-26T11:00:00Z","message":{"role":"user","content":"Inspect files"}}`,
+		`{"type":"assistant","uuid":"a1","sessionId":"thr-dup","timestamp":"2026-11-26T11:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu-dup","name":"read_file","input":{"path":"a.go"}}]}}`,
+		`{"type":"assistant","uuid":"a2","sessionId":"thr-dup","timestamp":"2026-11-26T11:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu-dup","name":"read_file","input":{"path":"b.go"}}]}}`,
+		`{"type":"user","uuid":"u2","sessionId":"thr-dup","timestamp":"2026-11-26T11:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-dup","content":"package a","is_error":false}]}}`,
+		`{"type":"assistant","uuid":"a3","sessionId":"thr-dup","timestamp":"2026-11-26T11:00:04Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu-2","name":"exec","input":{"cmd":"ls"}}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "thr-dup.jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewClaudeAdapter(root)
+	sources, err := adapter.Discover(true)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("Claude Discover = %+v, err=%v", sources, err)
+	}
+	plan, err := adapter.Plan(sources[0], nil)
+	if err != nil {
+		t.Fatalf("Claude Plan error = %v", err)
+	}
+	parsed, err := adapter.Parse(plan, nil)
+	if err != nil {
+		t.Fatalf("Claude Parse error = %v", err)
+	}
+
+	store, ctx := openTestStore(t)
+	sess, proj, _ := persistProjectedSession(t, ctx, store, parsed.Session, parsed.NewEvents, func(events []model.AgentEvent) (model.AgentSession, model.SessionProjection, error) {
+		return adapter.Project(parsed.Session, events)
+	})
+	want := []storedToolCall{
+		{callID: "tu-dup", toolName: "read_file", outputText: "package a", hasOutputText: true, status: "ok"},
+		{callID: "tu-2", toolName: "exec", outputText: "", status: "pending"},
+	}
+	assertToolCalls(t, proj.ToolCalls, want)
+	assertStoredToolCalls(t, readStoredToolCalls(t, ctx, store, sess.ID), want)
+}
+
 func TestGeminiAdapterPatchRewindLegacyAndWorkspaceResolution(t *testing.T) {
 	geminiHome := t.TempDir()
 	projDir := filepath.Join(geminiHome, "tmp", "demo-slug")
@@ -406,6 +595,130 @@ func TestAgyAdapterPositionalPairingAndReadOnlySummariesWithoutSHM(t *testing.T)
 	if proj.Messages[0].Text != "Fix build" {
 		t.Fatalf("expected <USER_REQUEST> unwrapped to 'Fix build', got %q", proj.Messages[0].Text)
 	}
+}
+
+func TestUniqueAgyCallID(t *testing.T) {
+	seen := make(map[string]struct{})
+	cases := []struct {
+		base       string
+		eventIndex int
+		want       string
+	}{
+		{base: "396:0", eventIndex: 10, want: "396:0"},
+		{base: "396:0", eventIndex: 12, want: "396:0@12"},
+		{base: "396:0", eventIndex: 12, want: "396:0@12#2"},
+		{base: "396:0", eventIndex: 12, want: "396:0@12#3"},
+		{base: "396:0", eventIndex: 13, want: "396:0@13"},
+	}
+	for _, tc := range cases {
+		if got := uniqueAgyCallID(seen, tc.base, tc.eventIndex); got != tc.want {
+			t.Fatalf("uniqueAgyCallID(%q, %d) = %q, want %q", tc.base, tc.eventIndex, got, tc.want)
+		}
+	}
+}
+
+func TestAgyAdapterProjectDeduplicatesRepeatedStepIndexCallIDs(t *testing.T) {
+	agyHome := t.TempDir()
+	logsDir := filepath.Join(agyHome, "brain", "conv-dedup", ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":1,"created_at":"2026-11-26T08:00:00Z","content":"<USER_REQUEST>\nRun checks\n</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":396,"created_at":"2026-11-26T08:00:01Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo first"}}]}`,
+		`{"type":"GENERIC","step_index":396,"created_at":"2026-11-26T08:00:02Z","status":"DONE","content":"first result"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":396,"created_at":"2026-11-26T08:00:03Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo second"}}]}`,
+		`{"type":"GENERIC","step_index":396,"created_at":"2026-11-26T08:00:04Z","status":"DONE","content":"second result"}`,
+		`{"type":"GENERIC","step_index":396,"created_at":"2026-11-26T08:00:05Z","status":"DONE","content":"orphan first"}`,
+		`{"type":"GENERIC","step_index":396,"created_at":"2026-11-26T08:00:06Z","status":"RUNNING","content":"orphan second"}`,
+	}, "\n") + "\n"
+	transcriptPath := filepath.Join(logsDir, "transcript_full.jsonl")
+	if err := os.WriteFile(transcriptPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewAgyAdapter(agyHome, nil)
+	sources, err := adapter.Discover(true)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("Agy Discover = %+v, err=%v", sources, err)
+	}
+	plan, err := adapter.Plan(sources[0], nil)
+	if err != nil {
+		t.Fatalf("Agy Plan error = %v", err)
+	}
+	parsed, err := adapter.Parse(plan, nil)
+	if err != nil {
+		t.Fatalf("Agy Parse error = %v", err)
+	}
+
+	store, ctx := openTestStore(t)
+	sess, proj, projAgain := persistProjectedSession(t, ctx, store, parsed.Session, parsed.NewEvents, func(events []model.AgentEvent) (model.AgentSession, model.SessionProjection, error) {
+		return adapter.Project(parsed.Session, events)
+	})
+	want := []storedToolCall{
+		{callID: "396:0", toolName: "run_command", outputText: "first result", hasOutputText: true, status: "ok"},
+		{callID: "396:0@3", toolName: "run_command", outputText: "second result", hasOutputText: true, status: "ok"},
+		{callID: "396:result", toolName: "unknown", outputText: "orphan first", hasOutputText: true, status: "ok"},
+		{callID: "396:result@6", toolName: "unknown", outputText: "orphan second", hasOutputText: true, status: "running"},
+	}
+	assertToolCalls(t, proj.ToolCalls, want)
+	assertToolCalls(t, projAgain.ToolCalls, want)
+	if !reflect.DeepEqual(normalizedToolCalls(proj.ToolCalls), normalizedToolCalls(projAgain.ToolCalls)) {
+		t.Fatalf("Project tool calls are not deterministic:\nfirst: %+v\nsecond: %+v", proj.ToolCalls, projAgain.ToolCalls)
+	}
+	assertStoredToolCalls(t, readStoredToolCalls(t, ctx, store, sess.ID), want)
+}
+
+func TestAgyAdapterProjectDeduplicatesFallbackEventIndexCallIDs(t *testing.T) {
+	agyHome := t.TempDir()
+	logsDir := filepath.Join(agyHome, "brain", "conv-fallback", ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":0,"created_at":"2026-11-26T09:00:00Z","content":"<USER_REQUEST>\nCheck fallback\n</USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-26T09:00:01Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo explicit"}}]}`,
+		`{"type":"GENERIC","step_index":3,"created_at":"2026-11-26T09:00:02Z","status":"DONE","content":"explicit result"}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T09:00:03Z","model":"gemini-3-pro","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo fallback"}}]}`,
+		`{"type":"GENERIC","created_at":"2026-11-26T09:00:04Z","status":"DONE","content":"fallback result"}`,
+		`{"type":"GENERIC","step_index":6,"created_at":"2026-11-26T09:00:05Z","status":"DONE","content":"explicit orphan"}`,
+		`{"type":"GENERIC","created_at":"2026-11-26T09:00:06Z","status":"DONE","content":"fallback orphan"}`,
+	}, "\n") + "\n"
+	transcriptPath := filepath.Join(logsDir, "transcript_full.jsonl")
+	if err := os.WriteFile(transcriptPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewAgyAdapter(agyHome, nil)
+	sources, err := adapter.Discover(true)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("Agy Discover = %+v, err=%v", sources, err)
+	}
+	plan, err := adapter.Plan(sources[0], nil)
+	if err != nil {
+		t.Fatalf("Agy Plan error = %v", err)
+	}
+	parsed, err := adapter.Parse(plan, nil)
+	if err != nil {
+		t.Fatalf("Agy Parse error = %v", err)
+	}
+
+	store, ctx := openTestStore(t)
+	sess, proj, projAgain := persistProjectedSession(t, ctx, store, parsed.Session, parsed.NewEvents, func(events []model.AgentEvent) (model.AgentSession, model.SessionProjection, error) {
+		return adapter.Project(parsed.Session, events)
+	})
+	want := []storedToolCall{
+		{callID: "3:0", toolName: "run_command", outputText: "explicit result", hasOutputText: true, status: "ok"},
+		{callID: "3:0@3", toolName: "run_command", outputText: "fallback result", hasOutputText: true, status: "ok"},
+		{callID: "6:result", toolName: "unknown", outputText: "explicit orphan", hasOutputText: true, status: "ok"},
+		{callID: "6:result@6", toolName: "unknown", outputText: "fallback orphan", hasOutputText: true, status: "ok"},
+	}
+	assertToolCalls(t, proj.ToolCalls, want)
+	assertToolCalls(t, projAgain.ToolCalls, want)
+	if !reflect.DeepEqual(normalizedToolCalls(proj.ToolCalls), normalizedToolCalls(projAgain.ToolCalls)) {
+		t.Fatalf("Project tool calls are not deterministic:\nfirst: %+v\nsecond: %+v", proj.ToolCalls, projAgain.ToolCalls)
+	}
+	assertStoredToolCalls(t, readStoredToolCalls(t, ctx, store, sess.ID), want)
 }
 
 func TestGenericAdapterFallback(t *testing.T) {

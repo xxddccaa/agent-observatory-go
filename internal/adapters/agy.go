@@ -362,6 +362,7 @@ func (a *AgyAdapter) Project(sess model.AgentSession, allEvents []model.AgentEve
 		outSum      int64
 		totalSum    int64
 	)
+	seenCallIDs := make(map[string]struct{})
 
 	cancelPending := func() {
 		for _, tc := range pending {
@@ -538,7 +539,7 @@ func (a *AgyAdapter) Project(sess model.AgentSession, allEvents []model.AgentEve
 					AgentSessionID: sess.ID,
 					TurnID:         &tid,
 					EventID:        &evID,
-					CallID:         fmt.Sprintf("%s:%d", stepIdx, pos),
+					CallID:         uniqueAgyCallID(seenCallIDs, fmt.Sprintf("%s:%d", stepIdx, pos), ev.EventIndex),
 					ToolName:       truncateRunes(name, 255),
 					ToolKind:       kind,
 					ArgumentsJSON:  argsRaw,
@@ -577,7 +578,7 @@ func (a *AgyAdapter) Project(sess model.AgentSession, allEvents []model.AgentEve
 					AgentSessionID: sess.ID,
 					TurnID:         turnPtrID(currentTurn),
 					EventID:        &evID,
-					CallID:         stepIdx + ":result",
+					CallID:         uniqueAgyCallID(seenCallIDs, stepIdx+":result", ev.EventIndex),
 					ToolName:       "unknown",
 					ToolKind:       "tool",
 					Status:         "pending",
@@ -700,6 +701,25 @@ func (a *AgyAdapter) Project(sess model.AgentSession, allEvents []model.AgentEve
 		ToolCalls: finalTools,
 		Spans:     spans,
 	}, nil
+}
+
+func uniqueAgyCallID(seen map[string]struct{}, base string, eventIndex int) string {
+	if _, exists := seen[base]; !exists {
+		seen[base] = struct{}{}
+		return base
+	}
+	candidate := fmt.Sprintf("%s@%d", base, eventIndex)
+	if _, exists := seen[candidate]; !exists {
+		seen[candidate] = struct{}{}
+		return candidate
+	}
+	for n := 2; ; n++ {
+		candidate = fmt.Sprintf("%s@%d#%d", base, eventIndex, n)
+		if _, exists := seen[candidate]; !exists {
+			seen[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 func agyUnwrapUserRequest(content string) string {

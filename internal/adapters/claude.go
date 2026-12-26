@@ -425,8 +425,10 @@ func (a *ClaudeAdapter) Project(sess model.AgentSession, allEvents []model.Agent
 					StartedAt:      ev.EventTimestamp,
 					CreatedAt:      nowStr,
 				}
+				if _, exists := toolsByCall[callID]; !exists {
+					toolOrder = append(toolOrder, callID)
+				}
 				toolsByCall[callID] = tc
-				toolOrder = append(toolOrder, callID)
 			case "tool_result":
 				callID := strField(block, "tool_use_id")
 				if tc, ok := toolsByCall[callID]; ok {
