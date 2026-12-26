@@ -1,4 +1,4 @@
-import{c as r,g as s}from"./index-JysAkJTk.js";/**
+import{c as r,g as s}from"./index-BSZGW2Gc.js";/**
  * @license @lucide/vue v1.33.0 - ISC
  *
  * This source code is licensed under the ISC license.

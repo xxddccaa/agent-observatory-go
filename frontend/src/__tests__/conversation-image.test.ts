@@ -250,6 +250,51 @@ describe("copyPngBlob and downloadPngBlob", () => {
     expect(revokeUrl).toHaveBeenCalledWith("blob:fake-png");
     vi.useRealTimers();
   });
+
+  it("still revokes the captured object URL when global URL.revokeObjectURL is removed before the timer fires", () => {
+    vi.useFakeTimers();
+    try {
+      const createUrl = vi.fn().mockReturnValue("blob:captured-png");
+      const revokeUrl = vi.fn();
+      vi.stubGlobal("URL", { ...URL, createObjectURL: createUrl, revokeObjectURL: revokeUrl });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+      downloadPngBlob(new Blob(["png"], { type: "image/png" }), "conversation-sample");
+      expect(createUrl).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
+
+      vi.unstubAllGlobals();
+      expect(() => vi.advanceTimersByTime(1000)).not.toThrow();
+      expect(revokeUrl).toHaveBeenCalledWith("blob:captured-png");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("downloads safely when URL.revokeObjectURL is missing or not callable", () => {
+    vi.useFakeTimers();
+    try {
+      const createUrl = vi.fn().mockReturnValue("blob:no-revoke");
+      vi.stubGlobal("URL", { createObjectURL: createUrl });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+      expect(() =>
+        downloadPngBlob(new Blob(["png"], { type: "image/png" }), "conversation-sample")
+      ).not.toThrow();
+      expect(createUrl).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+
+      vi.stubGlobal("URL", { createObjectURL: createUrl, revokeObjectURL: "not-a-function" });
+      expect(() =>
+        downloadPngBlob(new Blob(["png"], { type: "image/png" }), "conversation-sample")
+      ).not.toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() => vi.advanceTimersByTime(1000)).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("image export path sanitization", () => {

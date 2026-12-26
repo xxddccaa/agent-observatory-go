@@ -587,6 +587,8 @@ describe("live session detail", () => {
 afterEach(() => {
   document.body.innerHTML = "";
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("HistoryDetail Markdown rendering", () => {
@@ -812,15 +814,19 @@ describe("HistoryDetail Markdown rendering", () => {
 
       const copyPngBtn = [...mounted.root.querySelectorAll<HTMLButtonElement>(".image-bar button")]
         .find((button) => button.textContent?.includes("Copy PNG"))!;
+      vi.useFakeTimers();
       copyPngBtn.click();
       await flush();
       expect(write).toHaveBeenCalledTimes(2);
       expect(createUrl).toHaveBeenCalledOnce();
       expect(anchorClick).toHaveBeenCalledOnce();
       expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("downloaded");
+      vi.advanceTimersByTime(1000);
+      expect(revokeUrl).toHaveBeenCalledWith("blob:saved-png");
 
       mounted.app.unmount();
     } finally {
+      vi.useRealTimers();
       Reflect.deleteProperty(navigator, "clipboard");
     }
   });
@@ -1023,7 +1029,7 @@ describe("HistoryDetail selection image capture and export privacy", () => {
     const revokeUrl = vi.fn();
     vi.stubGlobal("URL", { ...URL, createObjectURL: createUrl, revokeObjectURL: revokeUrl });
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
-    return { write, createUrl, anchorClick };
+    return { write, createUrl, revokeUrl, anchorClick };
   }
 
   function selectText(startNode: Node, startOffset: number, endNode: Node, endOffset: number): Selection {
@@ -1282,7 +1288,7 @@ describe("HistoryDetail selection image capture and export privacy", () => {
 
   it("downloads the selected message region when clipboard fails and clears the selection bubble", async () => {
     sessionMarkdown.createSessionMarkdownRenderer.mockResolvedValue(asyncRenderer());
-    const { write, createUrl, anchorClick } = stubImageExport();
+    const { write, createUrl, revokeUrl, anchorClick } = stubImageExport();
     write.mockRejectedValueOnce(new Error("clipboard denied"));
     historyApi.getMessages.mockResolvedValue({
       messages: [
@@ -1296,27 +1302,34 @@ describe("HistoryDetail selection image capture and export privacy", () => {
       ],
     });
 
-    const mounted = await mountDetail();
-    const textNode = mounted.root.querySelector("#msg-assistant-1 .message-body p")!.firstChild!;
-    selectText(textNode, 0, textNode, 9);
-    await flush();
-    expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).not.toBeNull();
-    const imageBtn = mounted.root.querySelector<HTMLButtonElement>("#msg-assistant-1 .copy-image-btn")!;
-    expect(imageBtn.textContent?.trim()).toBe("Image (selection)");
+    try {
+      const mounted = await mountDetail();
+      const textNode = mounted.root.querySelector("#msg-assistant-1 .message-body p")!.firstChild!;
+      selectText(textNode, 0, textNode, 9);
+      await flush();
+      expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).not.toBeNull();
+      const imageBtn = mounted.root.querySelector<HTMLButtonElement>("#msg-assistant-1 .copy-image-btn")!;
+      expect(imageBtn.textContent?.trim()).toBe("Image (selection)");
 
-    imageBtn.click();
-    await flush();
-    expect(write).toHaveBeenCalledOnce();
-    expect(createUrl).toHaveBeenCalledOnce();
-    expect(anchorClick).toHaveBeenCalledOnce();
-    expect(capturedSvgs).toHaveLength(1);
-    expect(capturedSvgs[0]).toContain("Assistant");
-    expect(capturedSvgs[0]).not.toContain("bold");
-    expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("downloaded");
-    expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).toBeNull();
-    expect(imageBtn.title).toBe("Copy selection as PNG image");
-    expect(imageBtn.getAttribute("aria-label")).toBe("Copy selection as image");
-    mounted.app.unmount();
+      vi.useFakeTimers();
+      imageBtn.click();
+      await flush();
+      expect(write).toHaveBeenCalledOnce();
+      expect(createUrl).toHaveBeenCalledOnce();
+      expect(anchorClick).toHaveBeenCalledOnce();
+      expect(capturedSvgs).toHaveLength(1);
+      expect(capturedSvgs[0]).toContain("Assistant");
+      expect(capturedSvgs[0]).not.toContain("bold");
+      expect(mounted.root.querySelector(".hd-note")?.textContent).toContain("downloaded");
+      expect(mounted.root.querySelector('[data-testid="selection-bubble"]')).toBeNull();
+      expect(imageBtn.title).toBe("Copy selection as PNG image");
+      expect(imageBtn.getAttribute("aria-label")).toBe("Copy selection as image");
+      vi.advanceTimersByTime(1000);
+      expect(revokeUrl).toHaveBeenCalledWith("blob:captured-png");
+      mounted.app.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not treat header role selections as exportable image selections", async () => {

@@ -980,11 +980,13 @@ export async function copyPngBlob(
 
 export function downloadPngBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
+  // Capture revokeObjectURL now: the global URL may be swapped before the delayed cleanup runs.
+  const revoke = typeof URL.revokeObjectURL === "function" ? URL.revokeObjectURL.bind(URL) : null;
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename.endsWith(".png") ? filename : `${filename}.png`;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  if (revoke) window.setTimeout(() => revoke(url), 1000);
 }
