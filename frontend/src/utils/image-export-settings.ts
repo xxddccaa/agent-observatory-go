@@ -24,11 +24,14 @@ const URL_PATTERN_SOURCE = String.raw`\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\x60]+`;
 const PATH_BOUNDARY = "(^|[^A-Za-z0-9_.\\-/\\\\:])";
 const HIDDEN_SEGMENT = /[^\/\\\s"'`<>()\[\]{},;:|&>]+/.source;
 const HIDDEN_WINDOWS_SEGMENT = /[^\\\/\s"'`<>()\[\]{},;:|?*&]+/.source;
-const HIDDEN_SPACED_SEGMENT = `${HIDDEN_SEGMENT}(?: ${HIDDEN_SEGMENT})?`;
-const HIDDEN_WINDOWS_SPACED_SEGMENT = `${HIDDEN_WINDOWS_SEGMENT}(?: ${HIDDEN_WINDOWS_SEGMENT})?`;
-const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_SPACED_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
-const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_SPACED_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
-const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_SPACED_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
+// Unquoted spaces are ambiguous with separate shell arguments, so only join words that look like directory names.
+const HIDDEN_SPACED_WORD = /[A-Z0-9_\u0080-\uFFFF][^\s\/\\"'`<>()\[\]{},;:.|&>]+/.source;
+const HIDDEN_WINDOWS_SPACED_WORD = /[A-Z0-9_\u0080-\uFFFF][^\s\\\/"'`<>()\[\]{},;:.|?*&]+/.source;
+const HIDDEN_DIRECTORY_SEGMENT = `(?:${HIDDEN_SEGMENT}|${HIDDEN_SPACED_WORD}(?: ${HIDDEN_SPACED_WORD})*)`;
+const HIDDEN_WINDOWS_DIRECTORY_SEGMENT = `(?:${HIDDEN_WINDOWS_SEGMENT}|${HIDDEN_WINDOWS_SPACED_WORD}(?: ${HIDDEN_WINDOWS_SPACED_WORD})*)`;
+const HIDDEN_POSIX_PATH_SOURCE = `${PATH_BOUNDARY}(\\/(?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
+const HIDDEN_WINDOWS_PATH_SOURCE = `(^|[^A-Za-z0-9_])([A-Za-z]:[\\\\/](?:${HIDDEN_WINDOWS_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_WINDOWS_SEGMENT}[\\\\/]?)`;
+const HIDDEN_HOME_RELATIVE_SOURCE = `${PATH_BOUNDARY}(~[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}\\/)*${HIDDEN_SEGMENT}\\/?)`;
 const POSIX_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}(\\/(?:Users|home)\\/[^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)`;
 const WINDOWS_HOME_FOLD_SOURCE = `${PATH_BOUNDARY}([A-Za-z]:[\\\\/]Users[\\\\/][^/\\\\\\s"'\\x60<>()\\[\\]{},;:]+)([\\\\/])?`;
 
@@ -332,7 +335,7 @@ function hiddenCwdEdits(segment: string, cwd: string): PathTextEdit[] {
   if (!cwd) return [];
   const source =
     `${PATH_BOUNDARY}(${cwdPattern(cwd)})(?=$|[\\\\/]|[\\s"'\\x60<>()\\[\\]{},;:])` +
-    `(?:[\\\\/](?:${HIDDEN_SPACED_SEGMENT}[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
+    `(?:[\\\\/](?:${HIDDEN_DIRECTORY_SEGMENT}[\\\\/])*${HIDDEN_SEGMENT}\\/?)?`;
   return collectRegexEdits(segment, source, cwdFlags(cwd), (match, sourceText) => {
     const lead = match[1].length;
     const start = match.index + lead;
@@ -396,10 +399,11 @@ function sanitizeSegments(
 
   if (mode === "hidden") {
     runPass((segment) => quotedHiddenEdits(segment, normalizedCwd));
+    // Known cwd prefixes can contain multiple spaces, so match them before generic patterns split the path.
+    if (normalizedCwd) runPass((segment) => hiddenCwdEdits(segment, normalizedCwd));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_HOME_RELATIVE_SOURCE, "g"));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_POSIX_PATH_SOURCE, "g"));
     runPass((segment) => hiddenPatternEdits(segment, HIDDEN_WINDOWS_PATH_SOURCE, "gi"));
-    if (normalizedCwd) runPass((segment) => hiddenCwdEdits(segment, normalizedCwd));
     return current;
   }
 

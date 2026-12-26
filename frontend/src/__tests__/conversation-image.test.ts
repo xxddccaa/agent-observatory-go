@@ -376,6 +376,44 @@ describe("image export path sanitization", () => {
     ).toBe(`See "https://example.com/Users/alice/My%20Docs/a.ts" and [path]`);
   });
 
+  it("matches multi-word cwd prefixes before generic hidden patterns for POSIX and Windows", () => {
+    const posixCwd = "/Users/alice/My Very Long Docs";
+    expect(
+      sanitizeExportPathText("Open /Users/alice/My Very Long Docs/src/secret.ts now", posixCwd, "hidden"),
+    ).toBe("Open [path] now");
+    expect(sanitizeExportPathText("cwd /Users/alice/My Very Long Docs done", posixCwd, "hidden")).toBe(
+      "cwd [path] done",
+    );
+    expect(
+      sanitizeExportPathText("Open /Users/alice/My Very Long Docs/My Sub Docs/secret.ts now", posixCwd, "hidden"),
+    ).toBe("Open [path] now");
+    expect(
+      sanitizeExportPathText("cwd /Users/alice/My Very Long Docs/src/secret.ts", posixCwd, "relative"),
+    ).toBe("cwd src/secret.ts");
+    expect(
+      sanitizeExportPathText(
+        "See https://example.com/Users/alice/My Very Long Docs/src/secret.ts and /Users/alice/My Very Long Docs/a.ts",
+        posixCwd,
+        "hidden",
+      ),
+    ).toBe("See https://example.com/Users/alice/My Very Long Docs/src/secret.ts and [path]");
+
+    const windowsCwd = "C:\\Users\\alice\\My Very Long Docs";
+    expect(
+      sanitizeExportPathText("Open C:\\Users\\alice\\My Very Long Docs\\src\\secret.ts now", windowsCwd, "hidden"),
+    ).toBe("Open [path] now");
+    expect(sanitizeExportPathText("cwd C:\\Users\\alice\\My Very Long Docs done", windowsCwd, "hidden")).toBe(
+      "cwd [path] done",
+    );
+    expect(
+      sanitizeExportPathText(
+        "cwd C:\\Users\\alice\\My Very Long Docs\\src\\secret.ts",
+        windowsCwd,
+        "relative",
+      ),
+    ).toBe("cwd src\\secret.ts");
+  });
+
   it("stops unquoted spaced paths at prose, commands and pipes while keeping spaced directories", () => {
     const cwd = "/workspace/demo";
     expect(sanitizeExportPathText("Compare /tmp/a with src/main.ts and report.", cwd, "hidden")).toBe(
@@ -404,6 +442,21 @@ describe("image export path sanitization", () => {
         "hidden",
       ),
     ).toBe("Compare [path] with src\\main.cs and type [path] | findstr main");
+    expect(
+      sanitizeExportPathText("cp /tmp/app/a.ts src/main.ts && echo done", "/tmp/app", "hidden"),
+    ).toBe("cp [path] src/main.ts && echo done");
+    expect(sanitizeExportPathText("diff /tmp/a ./src/main.ts", "/tmp/app", "hidden")).toBe(
+      "diff [path] ./src/main.ts",
+    );
+    expect(
+      sanitizeExportPathText("cp /tmp/app/foo src/main.ts && echo done", "/tmp/app", "hidden"),
+    ).toBe("cp [path] src/main.ts && echo done");
+    expect(
+      sanitizeExportPathText("cp /tmp/app/a.ts /tmp/other/b.ts && echo done", "/tmp/app", "hidden"),
+    ).toBe("cp [path] [path] && echo done");
+    expect(sanitizeExportPathText("cat /tmp/My Docs/secret.ts | grep main", "/tmp/app", "hidden")).toBe(
+      "cat [path] | grep main",
+    );
   });
 });
 
@@ -439,6 +492,34 @@ describe("sanitizeMessageClone path privacy", () => {
     expect(sanitizeMessageClone(article).querySelector("code .token")?.textContent).toBe(
       "/workspace/demo/internal/main.go",
     );
+  });
+
+  it("hides multi-word cwd paths in message bodies for POSIX and Windows", () => {
+    const posixCwd = "/Users/alice/My Very Long Docs";
+    const posix = document.createElement("article");
+    posix.className = "message";
+    posix.innerHTML = `
+      <div class="message-body">
+        <p>Open ${posixCwd}/src/secret.ts and https://example.com/Users/alice/My%20Very%20Long%20Docs/a.ts</p>
+        <pre><code><span class="token">${posixCwd}</span></code></pre>
+      </div>
+    `;
+    const hiddenPosix = sanitizeMessageClone(posix, { pathDisplay: "hidden", cwd: posixCwd });
+    expect(hiddenPosix.querySelectorAll("p")[0].textContent).toBe(
+      "Open [path] and https://example.com/Users/alice/My%20Very%20Long%20Docs/a.ts",
+    );
+    expect(hiddenPosix.querySelector("code .token")?.textContent).toBe("[path]");
+
+    const windowsCwd = "C:\\Users\\alice\\My Very Long Docs";
+    const windows = document.createElement("article");
+    windows.className = "message";
+    windows.innerHTML = `
+      <div class="message-body">
+        <p>Open ${windowsCwd}\\src\\secret.ts</p>
+      </div>
+    `;
+    const hiddenWindows = sanitizeMessageClone(windows, { pathDisplay: "hidden", cwd: windowsCwd });
+    expect(hiddenWindows.querySelector("p")?.textContent).toBe("Open [path]");
   });
 
   it("matches paths across real search-highlight marks and leaves highlighted URLs untouched", () => {
@@ -608,6 +689,32 @@ describe("buildExportCard privacy options", () => {
     expect(hidden.querySelector(".export-title")?.textContent).toBe(
       "See https://example.com/Users/alice/project/a.ts and [path]",
     );
+  });
+
+  it("sanitizes multi-word cwd paths in visible titles for POSIX and Windows", () => {
+    const posixCwd = "/Users/alice/My Very Long Docs";
+    const posixCard = buildExportCard([messageElement()], {
+      metadata: {
+        ...metadata,
+        title: `Open ${posixCwd}/src/secret.ts`,
+        cwd: posixCwd,
+      },
+      pathDisplay: "hidden",
+    });
+    expect(posixCard.querySelector(".export-title")?.textContent).toBe("Open [path]");
+    expect(posixCard.querySelector(".export-header")?.textContent).not.toContain("My Very Long Docs");
+
+    const windowsCwd = "C:\\Users\\alice\\My Very Long Docs";
+    const windowsCard = buildExportCard([messageElement()], {
+      metadata: {
+        ...metadata,
+        title: `Open ${windowsCwd}\\src\\secret.ts`,
+        cwd: windowsCwd,
+      },
+      pathDisplay: "hidden",
+    });
+    expect(windowsCard.querySelector(".export-title")?.textContent).toBe("Open [path]");
+    expect(windowsCard.querySelector(".export-header")?.textContent).not.toContain("My Very Long Docs");
   });
 });
 
